@@ -1,0 +1,5 @@
+# Waist遥操作使能切换请求，true表示上使能，false表示下使能
+bool enable
+---
+bool success
+string message

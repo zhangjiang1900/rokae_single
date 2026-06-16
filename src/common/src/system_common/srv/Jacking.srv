@@ -1,0 +1,5 @@
+# Jacking.srv
+bool jacking # 1:上升 2:下降
+---
+bool success
+string message

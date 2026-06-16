@@ -1,0 +1,10 @@
+float64[7] seed_joints
+float64[7] anchor_joints
+float64[3] delta_pos_mm
+float64[9] delta_rot
+bool arm_side
+---
+bool success
+float64[7] joints
+int32 solver_code
+string message

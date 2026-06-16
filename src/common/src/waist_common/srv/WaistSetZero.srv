@@ -1,0 +1,4 @@
+# Waist遥操作设置零点
+uint32[2] zero_val # 0为俯仰 1为升降
+---
+bool success

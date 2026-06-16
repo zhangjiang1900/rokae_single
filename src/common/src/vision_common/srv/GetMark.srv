@@ -1,0 +1,5 @@
+# 请求：指定需要查询的相机（空表示返回所有相机）
+string camera_name  # 可选值："head"、"right_hand"、""（空字符串表示所有）
+---
+vision_common/Marker[] markers 
+bool success

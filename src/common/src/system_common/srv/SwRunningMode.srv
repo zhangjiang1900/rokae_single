@@ -1,0 +1,5 @@
+#SwRunningMode.srv
+int32 running_mode
+---
+bool success
+string message

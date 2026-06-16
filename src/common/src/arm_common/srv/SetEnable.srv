@@ -1,0 +1,5 @@
+bool enable
+bool servo_mode
+---
+bool success
+string message

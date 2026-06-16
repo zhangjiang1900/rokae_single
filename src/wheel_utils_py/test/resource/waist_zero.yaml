@@ -1,0 +1,9 @@
+kinco:
+  resolution: 65536
+  zero: 0
+  distance: 400
+
+zeroerr:
+  resolution: 524288
+  zero: 262144
+  degree: 60

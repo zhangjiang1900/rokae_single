@@ -1,0 +1,5 @@
+# Waist手动移动
+float64[2] pos_val # 0为俯仰 1为升降
+float64[2] vel_val # 0为俯仰 1为升降
+---
+bool success

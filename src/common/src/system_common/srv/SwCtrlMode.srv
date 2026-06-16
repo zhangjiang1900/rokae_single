@@ -1,0 +1,5 @@
+#SwCtrlMode.srv
+int32 ctrl_mode
+---
+bool success
+string message

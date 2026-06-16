@@ -1,0 +1,4 @@
+#ServoEnable.srv 
+int32 node_id # 1为腰部俯仰电机，2为腰部升降电机，3为头部转动电机，4为头部俯仰电机
+---
+bool success

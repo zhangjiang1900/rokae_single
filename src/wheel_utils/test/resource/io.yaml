@@ -1,0 +1,29 @@
+# 设置管脚0为低电平（false），电机正转
+- digital_output: 0  # 管脚编号
+  value: false        # 输出值为低电平
+
+# 设置管脚1为低电平（false），电机反转
+- digital_output: 1  # 管脚编号
+  value: false        # 输出值为低电平
+
+# group0控制电机正反转
+# group0包括管脚0和1,PIN0为0，PIN1为1,电机正转；
+# PIN0为1,PIN1为0,电机反转；PIN0,1均为0,电机保持
+- group_output: 0
+  value: [0, 1]  
+
+# group0包括管脚2,3,4,5
+- group_output: 1
+  value: [2, 3, 4, 5]
+
+# group2包括管脚6,7,8,9
+- group_output: 2
+  value: [6, 7, 8, 9]
+
+# group3包括管脚10,11,12,13
+- group_output: 3
+  value: [10, 11, 12, 13]
+
+# group4包括管脚14,15,16,17
+- group_output: 4
+  value: [14, 15, 16, 17]

@@ -1,0 +1,13 @@
+int32 key
+float64[6] pose_left
+float64 elbow_left
+bool has_elbow_left
+
+float64[6] pose_right
+float64 elbow_right
+bool has_elbow_right
+
+float64 zone
+---
+bool success
+string message

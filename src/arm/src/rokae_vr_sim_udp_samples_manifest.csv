@@ -1,0 +1,11 @@
+index,name,left_raw_x_m,left_raw_y_m,left_raw_z_m,left_qw,left_qx,left_qy,left_qz,left_lb,final_rokae_x_mm,final_rokae_y_mm,final_rokae_z_mm
+0,sim_udp_00_anchor,0,0,0,1,0,0,0,1,0,-0,-0
+1,sim_udp_01_z_020mm,-0.02,0,0,1,0,0,0,1,0,-0,20
+2,sim_udp_02_z_040mm,-0.04,0,0,1,0,0,0,1,0,-0,40
+3,sim_udp_03_z_050mm,-0.05,0,0,1,0,0,0,1,0,-0,50
+4,sim_udp_04_z_080mm,-0.08,0,0,1,0,0,0,1,0,-0,80
+5,sim_udp_05_z_100mm,-0.1,0,0,1,0,0,0,1,0,-0,100
+6,sim_udp_06_z_150mm,-0.15,0,0,1,0,0,0,1,0,-0,150
+7,sim_udp_07_z_180mm,-0.18,0,0,1,0,0,0,1,0,-0,180
+8,sim_udp_08_z_200mm,-0.2,0,0,1,0,0,0,1,0,-0,200
+9,sim_udp_09_z_250mm,-0.25,0,0,1,0,0,0,1,0,-0,250

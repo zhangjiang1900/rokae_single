@@ -1,0 +1,6 @@
+{
+  "cutF_hz": 2,
+  "ki": 0.0,
+  "maxDerivate": 0.1,
+  "maxAcc": 1
+}

@@ -1,0 +1,4 @@
+# Homing.srv
+---
+bool success
+string message

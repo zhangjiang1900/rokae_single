@@ -1,0 +1,9 @@
+#SetJoints.srv
+int32 key
+bool start
+float64[7] joints_left
+float64[7] joints_right
+float64 zone
+---
+bool success
+string message

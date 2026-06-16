@@ -1,0 +1,8 @@
+#SetSpeed.srv
+float32[] vel_cart
+float32[] acc_cart
+float32[] vel_joint
+float32[] acc_joint
+---
+bool success
+string message

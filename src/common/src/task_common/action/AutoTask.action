@@ -1,0 +1,15 @@
+# 目标：指定要执行的计划名称和参数
+int32 target_step           # 目标步数
+int32 target_cycle                 # 循环次数
+---
+# 结果：执行状态和信息
+bool success                # 执行是否成功
+string message              # 执行信息
+int32 completed_steps       # 完成的步骤数
+---
+# 反馈：当前执行状态
+int32 running_state
+int32 current_step          # 当前步骤
+int32 cur_cycle           # 当前作业循环次数
+string status_message       # 状态信息
+string current_task         # 当前task

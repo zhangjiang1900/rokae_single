@@ -1,0 +1,8 @@
+# SetVrInitState.srv
+float64[3] left_pos_xyz
+float64[3] left_pos_zyx
+float64[3] right_pos_xyz
+float64[3] right_pos_zyx
+---
+bool success
+string error_message

@@ -1,0 +1,5 @@
+#SwitchServo.srv
+bool servo_mode
+---
+bool success
+string message

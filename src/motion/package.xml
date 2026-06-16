@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>motion</name>
+  <version>0.0.0</version>
+  <description>Wheel Loong robot motion control package</description>
+  <maintainer email="lizihan@openloong.com">user</maintainer>
+  <license>TODO: License declaration</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>ament_index_cpp</depend>
+  <depend>rclcpp</depend>  
+  <depend>utils_common</depend> 
+  <depend>wheel_utils</depend>
+  <depend>motion_common</depend> 
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_lint_common</test_depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

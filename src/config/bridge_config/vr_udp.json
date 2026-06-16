@@ -1,0 +1,13 @@
+{
+  "Network_config": {
+    "VR_broadcast": {
+      "IP": "192.168.114.148",
+      "Port": 4032
+    },
+    "VR_rev": {
+      "IP": "0.0.0.0",
+      "Port": 5015
+    },
+    "connect_fail_cnt": 1
+  }
+}

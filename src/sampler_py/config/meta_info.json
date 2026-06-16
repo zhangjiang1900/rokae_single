@@ -1,0 +1,39 @@
+{
+  "author": "青龙",
+  "robot_type": "loong",
+  "SN": "",
+  "version": "1.0.0",
+  "ee_type": "omnipicker",
+  "camera_list": [
+    "head",
+    "hand_left",
+    "hand_right"
+  ],
+  "camera_fps": [
+    30,
+    30,
+    30
+  ],
+  "sensor_type": [
+    "rgbd",
+    "rgbd",
+    "rgbd"
+  ],
+  "joint": [
+    {
+      "name": "effector",
+      "fps": 200
+    },
+    {
+      "name": "end",
+      "fps": 200
+    },
+    {
+      "name": "joint",
+      "fps": 200
+    }
+  ],
+  "create_time": "2024-09-23 09:42:50 +08:00",
+  "duration": "15.058",
+  "file_size": "12222.12"
+}

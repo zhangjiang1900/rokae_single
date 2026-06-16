@@ -1,0 +1,8 @@
+effector_setup:
+  - type: "zhixing"
+    driver: "arm"
+    enable: "true"
+    limits: [0, 90]
+  - type: "finger"
+    driver: "driver"
+    enable: "false"

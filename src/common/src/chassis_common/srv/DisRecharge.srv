@@ -1,0 +1,4 @@
+#DisRecharge.srv
+---
+bool success
+string message

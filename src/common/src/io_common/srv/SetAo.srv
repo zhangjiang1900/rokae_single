@@ -1,0 +1,4 @@
+int32 analog_output
+int32 value 
+---
+bool success

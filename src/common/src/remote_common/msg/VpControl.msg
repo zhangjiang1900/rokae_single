@@ -1,0 +1,26 @@
+#VpControl.msg
+bool online
+bool button_a
+bool button_b
+bool button_x
+bool button_y
+bool button_lb
+bool button_rb
+float64 button_lt
+float64 button_rt
+int32 joystick_left
+int32 joystick_right
+float64[3] head_pos
+float64[3] head_rot
+float64[4] head_wxyz_quat
+float64[3] left_pos
+float64[3] left_rot
+float64[4] left_wxyz_quat
+float64[3] right_pos
+float64[3] right_rot
+float64[4] right_wxyz_quat
+float64 left_grab
+float64 right_grab
+bool left_is_init_pos
+bool right_is_init_pos
+bool is_raw_data

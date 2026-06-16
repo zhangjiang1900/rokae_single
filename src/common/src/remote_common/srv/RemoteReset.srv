@@ -1,0 +1,5 @@
+# RemoteReset.srv
+bool reset
+---
+bool success
+string message

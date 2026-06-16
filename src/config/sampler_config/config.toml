@@ -1,0 +1,144 @@
+# D405: 近距离头部相机（夹爪视角）
+# depth_enable=false: 下游 VLA(make_meta_json→bulter_lerobot / libero) 只用 color，
+# 不读 depth；关掉 depth 让 D405 同步流从 ~20fps 提升到 30fps。
+[[cameras]]
+depth_enable = false
+sn = "218622270843"
+name = "head"
+color_fps = 30
+color_topic = "/head/color/image_raw/compressed"
+color_compressed = true
+depth_fps = 30
+depth_topic = "/head/aligned_depth_to_color/image_raw"
+depth_compressed = false
+info_enable = true
+info_topic = "/head/color/camera_info"
+
+manufacturer = "RealSense"
+mode = "D405"
+width = 640
+height = 480
+
+# 亮度：30fps 下自动曝光上限只有 33ms，弱光偏暗。改用固定曝光保证恒定亮度、帧间不闪。
+# color_exposure 最大 33000(=1/30s)；color_gain 16~248；实测 exp=33000+gain=80 ≈ 平均亮度165。
+color_auto_exposure = false
+color_exposure = 33000
+color_gain = 20
+color_brightness = 0
+
+# D405 彩色源自测距成像器，色彩偏淡/偏软。下面是 ISP 后处理，不影响帧率：
+# 略提饱和度+锐度向 D435 观感靠拢；自动白平衡保持开启（白平衡是颜色准不准的关键）。
+# 太鲜/太锐就调小 saturation/sharpness；偏色可关 auto WB 手动设 color_white_balance(2800~6500)。
+color_auto_white_balance = true
+color_saturation = 80
+color_sharpness = 65
+# color_contrast = 50
+# color_white_balance = 4600
+
+infra1_enable = false
+infra2_enable = false
+infra1_topic = ""
+infra2_topic = ""
+
+# D435 -> "left": 外部视角相机之一（原 scene）
+# depth 关闭：3 个相机共用同一个 USB3 控制器(Bus02，唯一的 USB3)，带宽吃紧导致 D405 掉到 15fps。
+# VLA 只用 color 不用 depth，关掉 D435 depth 腾出带宽让 head(D405) 回到 30fps。需要 depth 再开。
+[[cameras]]
+depth_enable = false
+sn = "254622073536"
+name = "left"
+color_fps = 30
+color_topic = "/left/color/image_raw/compressed"
+color_compressed = true
+depth_fps = 30
+depth_topic = "/left/aligned_depth_to_color/image_raw"
+depth_compressed = false
+info_enable = true
+info_topic = "/left/color/camera_info"
+
+# 640x480 与下游 lerobot 目标一致(converter 会把任何尺寸 resize 到 640x480)，
+# 比 848x480 省 JPEG/拷贝 CPU，让 scene 从 ~28fps(单核打满)稳到 30fps。
+manufacturer = "RealSense"
+mode = "D435"
+width = 640
+height = 480
+
+# 全局相机外部光照充足，保持自动曝光。若偏暗可 color_brightness 调到 +20~40，
+# 或改 color_auto_exposure=false + color_exposure/color_gain 固定曝光。
+color_auto_exposure = true
+color_exposure = 0
+color_gain = 0
+color_brightness = 0
+
+infra1_enable = false
+infra2_enable = false
+infra1_topic = ""
+infra2_topic = ""
+
+# Orbbec Gemini -> "right": 第三个相机。UVC(非 RealSense)，camera_publisher 走 OpenCV/V4L2 分支，
+# 按序列号自动定位彩色节点(/dev/videoN 不稳定)。仅彩色 640x480@30(下游 VLA 不用 depth)。
+# 若物理左右接反，把这里 name 与上面 D435 的 name 对调即可。
+[[cameras]]
+depth_enable = false
+sn = "AY6B95F003S"
+name = "right"
+color_fps = 30
+color_topic = "/right/color/image_raw/compressed"
+color_compressed = true
+depth_fps = 30
+depth_topic = "/right/aligned_depth_to_color/image_raw"
+depth_compressed = false
+info_enable = false
+info_topic = "/right/color/camera_info"
+
+manufacturer = "Orbbec"
+mode = "Gemini"
+width = 640
+height = 480
+# MJPG: 在 USB 线上压缩(~10x 省带宽)，让三相机在同一个 USB3 控制器上都能 30fps。
+# 直通发布(不解码/不重编码)。若要回未压缩改成 "YUYV"。
+uvc_format = "MJPG"
+
+# 关节/末端数据来源: sampler_driver_state 节点把 /system_vr/get_info 转发到这两个话题
+[driver]
+pvt_fps = 100
+pvt_topic = "/sampler/driver_pvt"
+end_pos_fps = 100
+end_pos_topic = "/sampler/end_pos"
+
+# rokae_single 无底盘，设为空串则不录制
+[chassis]
+chassis_pose_topic = ""
+chassis_action_speed_topic = ""
+chassis_state_speed_topic = ""
+
+[robot.detail]
+type = "RokaeSingleArm"
+SN = "AR5"
+author = "rokae"
+version = "1.0.0"
+ee_type = "gripper"
+
+# larm=7: 单臂 7 自由度；lhand=1: 末端夹爪；其余为 0
+[robot.dof]
+lleg = 0
+rleg = 0
+larm = 7
+rarm = 0
+waist = 0
+neck = 0
+rhand = 0
+lhand = 1
+
+[storage]
+root = "/home/zj/rokae_single/record_data"
+
+[ws]
+port = 18780
+
+[general]
+preview_period = 0.67
+progress_period = 0.2
+preview_stride = 5
+
+enable_postprocess = false

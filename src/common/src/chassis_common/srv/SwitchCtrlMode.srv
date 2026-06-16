@@ -1,0 +1,5 @@
+#SwitchCtrlMode.srv
+int32 ctrl_mode # 1 -task; 2 -speed
+---
+bool success
+string message

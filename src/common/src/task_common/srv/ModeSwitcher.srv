@@ -1,0 +1,5 @@
+#Stop.srv
+int32 mode # 1：run 2：pause 3：stop 4:-99复位 
+---
+bool success
+string message

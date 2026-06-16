@@ -1,0 +1,7 @@
+# 夹抓控制请求,true表示打开,false表示关闭
+bool[2] gripper_ctrl  # 夹爪控制数组，[0]=左夹爪，[1]=右夹爪
+---
+# 夹抓控制响应
+bool success
+bool[2] cur_status  # 夹爪状态数组，[0]=左夹爪，[1]=右夹爪
+float64[2] cur_pose  # 夹爪状态数组，[0]=左夹爪，[1]=右夹爪

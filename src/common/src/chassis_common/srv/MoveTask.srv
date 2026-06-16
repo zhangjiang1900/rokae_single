@@ -1,0 +1,7 @@
+#MoveTask.srv
+string map_name
+string task
+int32 set_mode_cfg # 0 默认； 1 避障
+---
+bool success
+string message

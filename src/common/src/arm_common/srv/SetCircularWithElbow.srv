@@ -1,0 +1,22 @@
+int32 key
+
+float64[6] end_left
+float64 end_elbow_left
+bool end_has_elbow_left
+
+float64[6] mid_left
+float64 mid_elbow_left
+bool mid_has_elbow_left
+
+float64[6] end_right
+float64 end_elbow_right
+bool end_has_elbow_right
+
+float64[6] mid_right
+float64 mid_elbow_right
+bool mid_has_elbow_right
+
+float64 zone
+---
+bool success
+string message

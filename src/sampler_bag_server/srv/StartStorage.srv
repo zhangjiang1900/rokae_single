@@ -1,0 +1,6 @@
+string storage_root
+string[] topics
+---
+bool success
+string message
+

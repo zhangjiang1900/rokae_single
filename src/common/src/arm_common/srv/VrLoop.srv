@@ -1,0 +1,5 @@
+#VrLoop.srv
+bool start
+---
+bool success
+string message

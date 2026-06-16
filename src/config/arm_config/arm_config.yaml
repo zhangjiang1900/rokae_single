@@ -1,0 +1,81 @@
+# 机械臂参数表
+model: "jaka_k1"
+ip_1: 192.168.2.98
+ip_2: 192.168.2.99
+dof: 7
+mounting_pose: 1
+dh_convention: standard
+traj_vel_max: 2000.0 #单位，mm/s
+traj_acc_max: 2000.0 #单位，mm/s^2
+
+joint_parameters:
+  joint_1:
+    joint_pos_min: -180.0 #单位，deg
+    joint_pos_max: 180.0 #单位，deg
+    joint_vel_max: 90.0 #单位，deg/s
+    joint_acc_max: 400.0 #单位，deg/s^2
+    theta_offset: 0.0 #单位，rad
+    d: 210.0 #单位，mm
+    a: 0.0 #单位，mm
+    alpha: -90.0 #单位，deg 
+
+  joint_2:
+    joint_pos_min: -90.0
+    joint_pos_max: 90.0
+    joint_vel_max: 90.0
+    joint_acc_max: 400.0
+    theta_offset: 0.0
+    d: 0.0
+    a: 0.0
+    alpha: 90.0 
+    
+  joint_3:
+    joint_pos_min: -180.0
+    joint_pos_max: 180.0
+    joint_vel_max: 120.0
+    joint_acc_max: 400.0
+    theta_offset: -90.0
+    d: 328.5
+    a: 0.0
+    alpha: -90.0 
+
+  joint_4:
+    joint_pos_min: -30.0
+    joint_pos_max: 135.0
+    joint_vel_max: 120.0
+    joint_acc_max: 400.0
+    theta_offset: 0.0
+    d: 0.0
+    a: 0.0
+    alpha: 90.0 
+  
+  joint_5:
+    joint_pos_min: -180.0
+    joint_pos_max: 180.0
+    joint_vel_max: 150.0
+    joint_acc_max: 400.0
+    theta_offset: 0.0
+    d: 235.0
+    a: 0.0
+    alpha: -90.0 
+
+  joint_6:
+    joint_pos_min: -90.0
+    joint_pos_max: 90.0
+    joint_vel_max: 150.0
+    joint_acc_max: 400.0
+    theta_offset: 0.0
+    d: 0.0
+    a: 0.0
+    alpha: 90.0 
+
+  joint_7:
+    joint_pos_min: -180.0
+    joint_pos_max: 180.0
+    joint_vel_max: 150.0
+    joint_acc_max: 400.0
+    theta_offset: 0.0
+    d: 203.2
+    a: 0.0
+    alpha: 0.0   
+

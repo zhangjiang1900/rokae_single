@@ -1,0 +1,9 @@
+#SetPoint.srv
+string map_name
+string point_name
+int32 move_type  # 导航模式 1：前进导航，2：后退导航，3：横移导航
+float64[3] pose     # rz, x ,y
+bool mark_point # 是否设置当前位置和姿态为新的点
+---
+bool success
+string message

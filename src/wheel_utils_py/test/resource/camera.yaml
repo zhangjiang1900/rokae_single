@@ -1,0 +1,7 @@
+camera_parameters:
+  camera_head_serial: "243322070725"
+  camera_head_type: "D435"
+  camera_left_serial: "230322273425"
+  camera_left_type: "D405"
+  camera_right_serial: "230322273511"
+  camera_right_type: "D405"

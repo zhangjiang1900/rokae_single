@@ -1,0 +1,1 @@
+uint8 percent    # 0~100

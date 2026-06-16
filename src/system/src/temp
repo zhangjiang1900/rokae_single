@@ -1,0 +1,5 @@
+chassisHoldOnCli_ = this->create_client<chassisHoldOnCom>("/chassis/hold_on",
+    rmw_qos_profile_default,
+    client_callback_group_);
+if (chassisHoldOnCli_->wait_for_service(std::chrono::seconds(10)))
+RCLCPP_INFO(this->get_logger(), "chassisHoldOnComCmd 初始化完成");

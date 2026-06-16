@@ -1,0 +1,21 @@
+<!-- my_package/launch/my_launch.launch.xml -->
+<launch>
+    <node pkg="arm" exec="arm_driver_node" name="arm_driver_node" output="screen" />
+    <node pkg="chassis" exec="chassis_node" name="chassis_node" output="screen" />
+    <node pkg="io_ctrl" exec="io_ctrl_node" name="io_ctrl_node" output="screen" />
+    <node pkg="gripper_ctrl" exec="gripper_ctrl_node" name="gripper_ctrl_node" output="screen" />
+    <node pkg="aruco_detector" exec="aruco_detector_node" name="aruco_detector_node" output="screen" />
+    <node pkg="bridge" exec="bridge_node" name="bridge_node" output="screen" />
+    <node pkg="task" exec="task_node" name="task_node" output="screen" />
+    <node pkg="waist" exec="waist_node" name="waist_node" output="screen" />
+    <node pkg="system" exec="system_node" name="system_node" output="screen" />
+
+    <!-- 可选：传递参数到被包含的launch文件 -->
+    <include file="$(find-pkg-share multi_cameras)/launch/multi_cameras.py">
+        <arg name="camera_names" value="camera1,camera2" />
+        <arg name="fps" value="30" />
+    </include>
+
+    <include file="$(find-pkg-share sampler_py)/launch/launch_sampler.py" />
+    <node pkg="sampler_bag_server" exec="tcp_bag_server" name="bag_server" output="screen" />
+</launch>

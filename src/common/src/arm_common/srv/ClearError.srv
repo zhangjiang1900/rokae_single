@@ -1,0 +1,4 @@
+#ClearError.srv
+---
+bool success
+string message

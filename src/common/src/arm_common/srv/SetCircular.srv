@@ -1,0 +1,10 @@
+#SetCircular.srv
+int32 key
+float64[6] end_left     #x, y, z, rx, ry, rz
+float64[6] end_right     #x, y, z, rx, ry, rz
+float64[6] mid_left     #x, y, z, rx, ry, rz
+float64[6] mid_right     #x, y, z, rx, ry, rz
+float64 zone
+---
+bool success
+string message

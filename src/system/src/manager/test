@@ -1,0 +1,67 @@
+
+
+    // 处理task stop请求逻辑
+    void PlanBaseClass::handle_task_stop_request()
+    {
+        if (has_received_task_stop)
+        {
+            return;
+        }
+        if (!PlanBaseClass::task_stop_client_->wait_for_service(std::chrono::seconds(0)))
+        {
+            if (count % 1000 == 0)
+            {
+                RCLCPP_ERROR(plan_node_ptr->get_logger(), "task - stop 服务端未就绪");
+            }
+            quitFlag = false;
+            return;
+        }
+        if (is_task_stop_sent)
+        {
+            quitFlag = false;
+            return;
+        }
+        auto task_stop_request = std::make_shared<TaskStopCli::Request>();
+        task_stop_request->target_step = target_step;
+        task_stop_request->target_cycle = target_cycle;
+        auto future = task_stop_client_->async_send_request(
+            task_stop_request,
+            [this](rclcpp::Client<TaskStopCli>::SharedFuture future)
+            {
+                this->handle_task_stop_response(future);
+            });
+        RCLCPP_INFO(plan_node_ptr->get_logger(), "发送task Stop控制请求");
+        is_task_stop_sent = true; // 标记为已发送
+        quitFlag = false;
+    }
+    void PlanBaseClass::handle_task_stop_response(rclcpp::Client<TaskStopCli>::SharedFuture future)
+    {
+        try
+        {
+            task_stop_response = future.get(); // 获取响应结果
+            if (task_stop_response)
+            {
+                RCLCPP_INFO(plan_node_ptr->get_logger(), "task stop 收到响应: success=%d",
+                            task_stop_response->success);
+                if (task_stop_response->success)
+                {
+                    has_received_task_stop = true; // 标记已收到响应
+                }
+                else
+                {
+                    RCLCPP_ERROR(plan_node_ptr->get_logger(), "task stop 失败");
+                    has_received_task_stop = false;
+                }
+            }
+            else
+            {
+                RCLCPP_ERROR(plan_node_ptr->get_logger(), "task stop 未收到有效响应");
+                has_received_task_stop = false;
+            }
+        }
+        catch (const std::exception &e)
+        {
+            RCLCPP_ERROR(plan_node_ptr->get_logger(), "task stop 响应处理异常: %s", e.what());
+            has_received_task_stop = false;
+        }
+    }

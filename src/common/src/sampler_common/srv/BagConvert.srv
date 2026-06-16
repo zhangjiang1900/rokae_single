@@ -1,0 +1,5 @@
+string bag_dir      # rosbag dir
+string output_dir   # output dir
+---
+bool success
+string message

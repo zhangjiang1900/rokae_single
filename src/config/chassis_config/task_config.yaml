@@ -1,0 +1,14 @@
+home_carLeft:
+  - home
+  - backward
+  - photo
+carLeft_trash1_pick:
+  - backward2
+  - photo2
+# trash1_carLeft_place:
+#   - backward3
+carLeft_trash2_pick:
+  - backward3
+  - photo3
+trash1_home:
+  - home

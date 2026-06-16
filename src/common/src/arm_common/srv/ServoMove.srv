@@ -1,0 +1,6 @@
+#ServoMove.srv
+
+bool start
+---
+bool success
+string message

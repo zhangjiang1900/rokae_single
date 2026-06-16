@@ -1,0 +1,6 @@
+int32 cmd
+int32 key
+float64[7] left_value
+float64[7] right_value
+---
+bool success

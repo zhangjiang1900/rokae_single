@@ -1,0 +1,5 @@
+# ManualConnect.srv
+bool connect
+---
+bool success
+string message

@@ -1,0 +1,8 @@
+#SetCartesion.srv
+int32 key
+float64[6] pose_left     #x, y, z, rx, ry, rz
+float64[6] pose_right     #x, y, z, rx, ry, rz
+float64 zone
+---
+bool success
+string message

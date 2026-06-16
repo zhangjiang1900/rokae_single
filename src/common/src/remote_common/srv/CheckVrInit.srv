@@ -1,0 +1,4 @@
+# CheckInit.srv
+bool reset
+---
+bool success

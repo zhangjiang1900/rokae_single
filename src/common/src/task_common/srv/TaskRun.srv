@@ -1,0 +1,6 @@
+int32 target_step           # 目标步数
+int32 target_cycle                 # 循环次数
+---
+bool success                # 执行是否成功
+string message              # 执行信息
+int32 completed_steps       # 完成的步骤数

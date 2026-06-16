@@ -1,0 +1,5 @@
+# GetObj.srv
+int32 obj #
+---
+bool success
+vision_common/Object[] objects
