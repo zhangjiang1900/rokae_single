@@ -253,6 +253,28 @@ if(ENABLE_ROKAE_KINEMATICS_VERIFY)
   )
 endif()
 
+# 迭代法（mink 端口）IK 自检：用几何法 FK/IK 做基准验证，仅依赖 Eigen。
+option(ENABLE_ROKAE_ITER_IK_VERIFY "Build rokae_iter_ik_verify (iterative IK self-check)" OFF)
+
+if(ENABLE_ROKAE_ITER_IK_VERIFY)
+  add_executable(rokae_iter_ik_verify
+    ../tools/rokae_iter_ik_verify.cpp
+    src/rokae_kinematic_solver.cpp
+    src/rokae_kinematic_solver_iterative.cpp
+  )
+
+  set_target_properties(rokae_iter_ik_verify PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+  )
+
+  target_include_directories(rokae_iter_ik_verify
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${WHEEL_UTILS_EIGEN3_INCLUDE_DIR}
+  )
+endif()
+
 # add_executable(lowpass_filter_s
 #   ../tools/lowpass_filter_s.cpp
 # )

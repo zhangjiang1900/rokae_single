@@ -44,6 +44,9 @@ class CameraConfig(BaseModel):
     color_saturation: Optional[int] = None     # 0..100  (higher = more vivid)
     color_sharpness: Optional[int] = None      # 0..100
     color_contrast: Optional[int] = None        # 0..100
+    # software per-frame blue-channel multiply (RealSense color path only). D405's blue is
+    # ~20% low vs R/G (yellow cast); 1.25 lifts B/R≈0.8→1.0 to match the D435. 1.0 = off.
+    color_blue_gain: float = 1.0
 
     # UVC (non-RealSense, e.g. Orbbec) wire format. "YUYV" = raw (heavy USB bandwidth);
     # "MJPG" = compressed on the wire (~10x less) and published as JPEG passthrough (no re-encode).

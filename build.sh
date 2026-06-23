@@ -1,30 +1,36 @@
 
-colcon build --packages-up-to rokae_arm bridge system driver\
+colcon build --packages-up-to rokae_arm bridge system driver \
   --allow-overriding arm_common bridge_common camera_common chassis_common \
   gripper_common io_common remote_common system_common task_common vision_common wheel_utils
 
+colcon build --packages-select hand_eye_calibrate
 
 然后按这个顺序操作。
+
+
+export WHEEL_CONFIG_HOME=/home/zj/rokae_single/src
+ros2 run bridge bridge_node
+
 
 终端1，启动机械臂：
 
 source /opt/ros/humble/setup.bash
-source /home/zj/rokae/install/setup.bash
+source /home/zj/rokae_single/install/setup.bash
 ros2 run rokae_arm rokae_arm_driver_node_ar5
 终端2，启动 bridge：
 
 source /opt/ros/humble/setup.bash
-source /home/zj/rokae/install/setup.bash
+source /home/zj/rokae_single/install/setup.bash
 ros2 run bridge bridge_node
 终端3，启动 system：
 
 source /opt/ros/humble/setup.bash
-source /home/zj/rokae/install/setup.bash
+source /home/zj/rokae_single/install/setup.bash
 ros2 run system system_node_vr
 终端4，做实验前准备：
 
 source /opt/ros/humble/setup.bash
-source /home/zj/rokae/install/setup.bash
+source /home/zj/rokae_single/install/setup.bash
 
 ros2 service call /arm/clear_error arm_common/srv/ClearError "{}"
 ros2 service call /arm/set_enable arm_common/srv/SetEnable "{enable: true, servo_mode: false}"

@@ -894,6 +894,14 @@ RokaeArmDriverNode::RokaeArmDriverNode(const rclcpp::NodeOptions &options):
             my_callback_group_
         );
 
+        // RL 调试专用伺服服务(暂同 v4 8ms),独立于 /arm/switch_servo 和 _vla
+        switch_servo_rl_service_ = this->create_service<arm_common::srv::SwitchServo>(
+            "/arm/switch_servo_rl",
+            std::bind(&RokaeArmDriverNode::handle_arm_switch_servo_rl, this, std::placeholders::_1, std::placeholders::_2),
+            rmw_qos_profile_services_default,
+            my_callback_group_
+        );
+
         clear_error_service_ = this->create_service<arm_common::srv::ClearError>(  // 新增清除报错服务
             "/arm/clear_error",
             std::bind(&RokaeArmDriverNode::handle_arm_clear_error, this, std::placeholders::_1, std::placeholders::_2),
@@ -3988,6 +3996,27 @@ void RokaeArmDriverNode::handle_arm_switch_servo_vla(
         ? (request->servo_mode ? "servo mode enabled (VLA)" : "servo mode disabled (VLA)")
         : (request->servo_mode ? "failed to enable servo mode (VLA)"
                                : "failed to disable servo mode (VLA)");
+}
+
+// RL 调试专用伺服服务：始终走 switchServoMode_RL(暂同 v4 8ms)。和 /arm/switch_servo、/arm/switch_servo_vla 独立。
+void RokaeArmDriverNode::handle_arm_switch_servo_rl(
+    const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
+    std::shared_ptr<arm_common::srv::SwitchServo::Response> response) {
+
+    if (!arm_driver_initialized_) {
+        response->success = false;
+        response->message = "arm driver not initialized";
+        RCLCPP_WARN(this->get_logger(), "Arm driver not initialized yet.");
+        return;
+    }
+
+    bool ok = ar5_arm_driver->switchServoMode_RL(request->servo_mode);
+
+    response->success = ok;
+    response->message = ok
+        ? (request->servo_mode ? "servo mode enabled (RL)" : "servo mode disabled (RL)")
+        : (request->servo_mode ? "failed to enable servo mode (RL)"
+                               : "failed to disable servo mode (RL)");
 }
 
 void RokaeArmDriverNode::handle_arm_servo_move(

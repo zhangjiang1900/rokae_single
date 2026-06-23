@@ -144,6 +144,12 @@ class RokaeArmDriverNode : public rclcpp::Node{
             std::shared_ptr<arm_common::srv::SwitchServo::Response> response
         );
 
+        // RL 调试专用伺服服务 handler(走 switchServoMode_RL,暂同 v4)
+        void handle_arm_switch_servo_rl(
+            const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
+            std::shared_ptr<arm_common::srv::SwitchServo::Response> response
+        );
+
         void handle_arm_switch_servo_v2(
             const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
             std::shared_ptr<arm_common::srv::SwitchServo::Response> response
@@ -241,6 +247,7 @@ class RokaeArmDriverNode : public rclcpp::Node{
         rclcpp::Service<arm_common::srv::SetSpeed>::SharedPtr set_speed_;
         rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_service_;
         rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_vla_service_;
+        rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_rl_service_;
         rclcpp::Service<arm_common::srv::ServoMove>::SharedPtr vr_control_service_; 
         rclcpp::Service<arm_common::srv::ClearError>::SharedPtr clear_error_service_;
         rclcpp::Service<arm_common::srv::SolveRokaeDeltaIk>::SharedPtr solve_rokae_delta_ik_service_;

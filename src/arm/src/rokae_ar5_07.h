@@ -234,6 +234,7 @@ class AR5 {
         bool switchServoMode_v6(bool servo_mode);
         bool switchServoMode_v7(bool servo_mode);
         bool switchServoMode_VLA(bool servo_mode);  // v4 同款逻辑，专用 40ms 周期匹配 VLA 推理节拍
+        bool switchServoMode_RL(bool servo_mode);   // RL 调试专用，暂同 v4(8ms)，独立改不影响 v4/VLA
 
         bool setJoint_left(const std::vector<float> &JointPos, bool block);
         bool setJoint_right(const std::vector<float> &JointPos, bool block);

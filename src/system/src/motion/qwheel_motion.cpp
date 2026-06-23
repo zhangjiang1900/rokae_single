@@ -343,6 +343,26 @@ bool QWheelMotion::quatIK_rokae(ArmDelta &remote_cmd, double q_now[7], double q_
     const Vector7d q_seed = double_to_vector(q_now);
     const VFA7IKSolution ik_result = vfa7_ik_tool(tf_new, q_seed, arm_side);
     if (!ik_result.ik_success) {
+        // [DIAG] IK 失败：打印 seed 关节(=当前实际关节)与目标，限频避免刷屏。
+        // 注意：失败时本函数 return false 且不写 q_end，上层【保持 joints_left_exp_】，
+        //       并不会把命令设成 q_seed。q_seed 仅作为 IK 的初值。
+        static int s_fail_cnt = 0;
+        if (s_fail_cnt++ % 50 == 0) {
+            const VFA7Geom geom = get_vfa7_geom();
+            std::cout << "[DIAG][quatIK_rokae] IK FAIL arm=" << arm_side
+                      << " reason=\"" << ik_result.err_msg << "\""
+                      << "\n  q_seed(deg)=[";
+            for (int i = 0; i < 7; ++i) {
+                const double deg = q_seed(i) * 180.0 / M_PI;
+                const double lo = geom.joint_min(i) * 180.0 / M_PI;
+                const double hi = geom.joint_max(i) * 180.0 / M_PI;
+                const double margin = std::min(deg - lo, hi - deg);  // 距最近限位的余量(deg)
+                std::cout << "J" << i + 1 << "=" << deg
+                          << "(余量" << margin << ")" << (i < 6 ? ", " : "");
+            }
+            std::cout << "]\n  target_pos(mm)=[" << tf_new(0, 3) << ", "
+                      << tf_new(1, 3) << ", " << tf_new(2, 3) << "]" << std::endl;
+        }
         return false;
     }
 
@@ -351,6 +371,17 @@ bool QWheelMotion::quatIK_rokae(ArmDelta &remote_cmd, double q_now[7], double q_
     vfa7_clamp_joint_limits(q_target, get_vfa7_geom());
 
     if (vfa7_joint_movement_distance(q_target, q_seed) >= M_PI) {
+        // [DIAG] 解出来了但相对 seed 跳变过大被拒(同样 return false -> 上层保持)。
+        static int s_jump_cnt = 0;
+        if (s_jump_cnt++ % 50 == 0) {
+            std::cout << "[DIAG][quatIK_rokae] JUMP REJECT arm=" << arm_side
+                      << " dist(rad)=" << vfa7_joint_movement_distance(q_target, q_seed)
+                      << "\n  q_seed(deg)=[";
+            for (int i = 0; i < 7; ++i) std::cout << q_seed(i) * 180.0 / M_PI << (i < 6 ? ", " : "");
+            std::cout << "]\n  q_target(deg)=[";
+            for (int i = 0; i < 7; ++i) std::cout << q_target(i) * 180.0 / M_PI << (i < 6 ? ", " : "");
+            std::cout << "]" << std::endl;
+        }
         return false;
     }
 

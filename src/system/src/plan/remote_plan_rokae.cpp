@@ -5,6 +5,7 @@
 #include <cmath>
 #include <ctime>
 #include <cstring>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -382,6 +383,21 @@ namespace Plan
                 }
             }
 
+            // [DIAG] 回 home 触发溯源：只有 init_flag(=VR button_X) 能触发回 home。
+            // 上升沿打印，确认到底是不是 X 键(或其误触)导致"没按 X 也回 home"。
+            {
+                static bool s_prev_init_flag = false;
+                if (left_remote_cmd_.init_flag && !s_prev_init_flag)
+                {
+                    std::cout << "[DIAG][back_home] init_flag 上升沿 -> 触发回 home"
+                              << " | q_now(deg)=[";
+                    for (int i = 0; i < 7; ++i)
+                        std::cout << dc.armOut.left_arm_joints[i] * 180.0 / M_PI << (i < 6 ? ", " : "");
+                    std::cout << "]" << std::endl;
+                }
+                s_prev_init_flag = left_remote_cmd_.init_flag;
+            }
+
             if (left_remote_cmd_.init_flag)
             {
                 left_back_home_ = true;
@@ -525,6 +541,11 @@ namespace Plan
             dc.gripperIn.gripper[1] = 0.0;
             dc.shmGripperIn.set(&dc.gripperIn);
            
+            // [PERF] 下面整段 V2_DEBUG 只是日志，却每 8ms 周期 std::cout 刷一大段(带 flush)，
+            // 是 "VR发布线程过载/无法维持8ms周期" 的主因，也会带来运动抖动。默认关闭；
+            // 需要时 export ROKAE_V2_DEBUG=1 再启动节点即可恢复。
+            static const bool v2_debug_enabled = (std::getenv("ROKAE_V2_DEBUG") != nullptr);
+            if (v2_debug_enabled) {
             const std::array<double, 7> desired_target = [&]() {
                 std::array<double, 7> q{};
                 for (int i = 0; i < kArmDof; ++i)
@@ -625,6 +646,7 @@ namespace Plan
                        << "ms, SEVERE:>" << kElapsedSevereMs << "ms)\n"
                        << "##############################";
             std::cout << debug_line.str() << std::endl;
+            }  // if (v2_debug_enabled)
               
             left_grab_was_active_ = left_grab_active;
         }else{

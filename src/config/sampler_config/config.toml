@@ -19,11 +19,14 @@ mode = "D405"
 width = 640
 height = 480
 
-# 亮度：30fps 下自动曝光上限只有 33ms，弱光偏暗。改用固定曝光保证恒定亮度、帧间不闪。
-# color_exposure 最大 33000(=1/30s)；color_gain 16~248；实测 exp=33000+gain=80 ≈ 平均亮度165。
+# D405 固定曝光。实测(50Hz 市电): 不闪曝光必须是 10ms 整数倍, 且必须 <33ms 才有 30fps。
+#   exp=33000 -> 15fps(还略闪 CV3.5%);  exp=16000/8000 -> 30fps 但闪(CV~4-5%);
+#   exp=20000(=2x10ms) -> 30fps + 几乎不闪(CV0.1%) + 这几档里最亮。选它。
+# gain 补亮度: 实测 20000+gain40 -> lum≈53 ≈ 原 33000/20 的亮度(50)。
+# 想少噪点(偏暗)用 gain30(lum43); 想更亮用 gain50(lum62)。
 color_auto_exposure = false
-color_exposure = 33000
-color_gain = 20
+color_exposure = 20000
+color_gain = 40
 color_brightness = 0
 
 # D405 彩色源自测距成像器，色彩偏淡/偏软。下面是 ISP 后处理，不影响帧率：
@@ -34,6 +37,10 @@ color_saturation = 80
 color_sharpness = 65
 # color_contrast = 50
 # color_white_balance = 4600
+# D405 蓝色通道天生偏低 ~20%(B/R≈0.80)→ 偏黄；D435 是 B/R≈1.0。白平衡(K)会同时动蓝和绿，
+# 单调白平衡只能把黄换成绿，治不了根。改用软件只抬蓝通道(发布前对 B 乘以增益)：
+# 1.25 实测把 B/R 0.80→~1.0、绿不动，向 D435 看齐。偏蓝就调小(1.15)，还黄就调大(1.3)。1.0=关闭。
+color_blue_gain = 1.25
 
 infra1_enable = false
 infra2_enable = false

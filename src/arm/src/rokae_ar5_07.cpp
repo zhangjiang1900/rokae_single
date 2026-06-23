@@ -2291,6 +2291,145 @@ bool AR5::switchServoMode_VLA(bool mode) {
     }
 }
 
+// RL 专用伺服模式：暂时和 v4 完全一样(8ms)，独立出来给 RL 调试用，改它不影响 v4 / VLA / VR。
+// 每一步都打 [switchServoMode_RL] stage 日志，方便定位卡在哪一步。
+bool AR5::switchServoMode_RL(bool mode) {
+    std::error_code ec;
+    try {
+        if (mode) {
+
+            std::cout << "[switchServoMode_RL] stage=setRtNetworkTolerance(20)" << std::endl;
+            robot_0.setRtNetworkTolerance(20, ec);
+            if (ec) {
+                std::cerr << "[switchServoMode_RL] setRtNetworkTolerance failed: " << ec.message() << std::endl;
+                return false;
+            }
+            ec.clear();
+
+            std::cout << "[switchServoMode_RL] stage=setOperateMode(automatic)" << std::endl;
+            robot_0.setOperateMode(rokae::OperateMode::automatic, ec);
+            if (ec) {
+                std::cerr << "[switchServoMode_RL] setOperateMode failed: " << ec.message() << std::endl;
+                return false;
+            }
+            ec.clear();
+
+            std::cout << "[switchServoMode_RL] stage=setMotionControlMode(RtCommand)" << std::endl;
+            robot_0.setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
+            if (ec) {
+                std::cerr << "[switchServoMode_RL] setMotionControlMode(RtCommand) failed: " << ec.message() << std::endl;
+                return false;
+            }
+            ec.clear();
+
+            std::cout << "[switchServoMode_RL] stage=setPowerState(true)" << std::endl;
+            robot_0.setPowerState(true, ec);
+            if (ec) {
+                std::cerr << "[switchServoMode_RL] setPowerState failed: " << ec.message() << std::endl;
+                return false;
+            }
+            ec.clear();
+
+            robot_0.startReceiveRobotState(
+                std::chrono::milliseconds(1),
+                {rokae::RtSupportedFields::jointPos_m});
+            rt_state_receiving_.store(true);
+
+            std::cout << "[switchServoMode_RL] stage=getRtMotionController" << std::endl;
+            rtCon_ = robot_0.getRtMotionController().lock();
+            if (!rtCon_) {
+                std::cerr << "[switchServoMode_RL] getRtMotionController failed" << std::endl;
+                return false;
+            }
+
+            while (robot_0.updateRobotState(std::chrono::steady_clock::duration::zero())) {}
+
+            robot_0.updateRobotState(std::chrono::milliseconds(1));
+
+            std::array<double, 7> q_now{};
+            if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) != 0) {
+                q_now = robot_0.jointPos(ec);
+            }
+
+            cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
+            //第一帧同步
+            Data::armStruct arm_sync{};
+            for (int i = 0; i < arm_dof; ++i) {
+                cmd_joint_value_left.joints[i] = q_now[i];
+
+                arm_sync.left_arm_joints[i] = q_now[i];
+                arm_sync.right_arm_joints[i] = 0.0;
+
+                dc.armOut.left_arm_joints[i] = q_now[i];
+                dc.armOut.right_arm_joints[i] = 0.0;
+            }
+
+            std::memset(arm_sync.left_arm_cart, 0, sizeof(arm_sync.left_arm_cart));
+            std::memset(arm_sync.right_arm_cart, 0, sizeof(arm_sync.right_arm_cart));
+            std::memset(dc.armOut.left_arm_cart, 0, sizeof(dc.armOut.left_arm_cart));
+            std::memset(dc.armOut.right_arm_cart, 0, sizeof(dc.armOut.right_arm_cart));
+
+            dc.armIn = arm_sync;
+            dc.shmArmIn.set(&dc.armIn);
+            dc.shmArmOut.set(&dc.armOut);
+
+            for (int i = 0; i < arm_dof; ++i) {
+                cmd_joint_value_left.joints[i] = q_now[i];
+            }
+
+            std::cout << "[switchServoMode_RL] setServoJoint period=" << servo_period_s_
+                      << " lookahead=" << servo_lookahead_s_ << " (暂同 v4 8ms)" << std::endl;
+            rtCon_->setServoJoint(servo_period_s_, servo_lookahead_s_, servo_kp_, ec);
+            if (ec) {
+                std::cerr << "[switchServoMode_RL] setServoJoint failed: " << ec.message() << std::endl;
+                return false;
+            }
+            std::cout << "[switchServoMode_RL] stage=startMove(jointPosition)" << std::endl;
+            rtCon_->startMove(rokae::RtControllerMode::jointPosition);
+
+            // 立刻 prime 当前关节，避免 startMove 后空窗
+            rtCon_->sendCommand(cmd_joint_value_left);
+
+            // 控制线程下发节拍 = v4 的 8ms
+            rt_active_servo_period_s_.store(servo_period_s_);
+
+            is_servo_mode_left = true;
+            is_servo_mode_.store(true);
+
+            rt_joint_servo_started_ = true;
+            rt_use_control_loop_v4_ = true;  // 复用 v4 的 shmArmIn->sendCommand 透传路径
+
+            std::cout << "servo mode enabled (RL joint_s_line, " << servo_period_s_ * 1000.0
+                      << "ms)" << std::endl;
+            return true;
+        }
+
+        is_servo_mode_left = false;
+        is_servo_mode_.store(false);
+        servo_mode_mask_.store(0);
+        rt_joint_servo_started_ = false;
+        rt_use_control_loop_v4_ = false;
+        rt_active_servo_period_s_.store(servo_period_s_);
+        if (rtCon_) {
+            try { rtCon_->stopMove(); } catch (...) {}
+            try { rtCon_->stopServoJoint(); } catch (...) {}
+        }
+        try {
+            robot_0.stopReceiveRobotState();
+            rt_state_receiving_.store(false);
+        } catch (...) {
+            rt_state_receiving_.store(false);
+        }
+        rtCon_.reset();
+        robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
+        std::cout << "servo mode disabled (RL joint_s_line)" << std::endl;
+        return true;
+    } catch (const std::exception &e) {
+        std::cerr << "switchServoMode_RL exception: " << e.what() << std::endl;
+        return false;
+    }
+}
+
 bool AR5::switchServoMode_v5(bool mode) {
     std::error_code ec;
 

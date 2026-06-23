@@ -1,94 +1,80 @@
 ---
 name: rokae-vla-rl
-description: Guides real-robot VLA + RL work on the Rokae AR5 single arm — how rokae_single, openpi, and third/dsrl_pi0 fit together, the hard "what may change" boundaries, verified technical facts, and the phased plan for fusing DSRL (latent-noise RL steering of pi0) on the real robot. Use whenever working under src/vla, wiring openpi inference/serving, or integrating dsrl_pi0 / real-machine RL.
+description: Guides real-robot VLA + RL work on the Rokae AR5 single arm — how rokae_single / openpi / the RL trees fit together, the hard "what may change" boundaries, and VERIFIED facts about the servo/shm/filter/home mechanics that bite if you get them wrong. Real-machine RL is now HIL-SERL (joint-delta, src/reinforcement_learning/hil-serl); DSRL is set aside. Use whenever wiring openpi VLA inference, the shm/servo motion path, or the HIL-SERL RokaeEnv.
 ---
 
-# Rokae real-robot VLA + RL integration
+# Rokae real-robot VLA + RL
 
-One project spans four trees. The robot stack is ready (arm/camera/gripper). Goal:
-**(1)** real-machine test the openpi VLA (pi0_rokae_lora) inference, **(2)** fuse `third/dsrl_pi0`
-(latent-noise RL that *steers* pi0 without retraining it).
+Robot stack (arm/camera/gripper) is ready. Two goals:
+1. **VLA inference** — openpi `pi0_rokae_lora` running on the real arm (`execute_openpi_rokae.py`). **Working.**
+2. **Real-machine RL** — **HIL-SERL** (RLPD/SAC + human interventions + learned image reward), joint-delta,
+   first task = grasp one object. See `[[rokae-realmachine-rl-hilserl]]`. **DSRL is SET ASIDE** (the old
+   `src/vla/rl` P0 wrapper still exists but is parked).
 
-## Hard boundaries — DO NOT cross
+## Hard boundaries
 
-- **All RL/VLA edits live in `src/vla/` only.** Never modify other rokae_single packages
-  (arm, system, bridge, sampler_*, driver, wheel_utils, common) for VLA/RL work.
-- **`src/vla/openpi-client/` is the VLA-inference client; treat its modules as stable.** NOTE: the user
-  flattened it — modules live **directly** under `src/vla/openpi-client/` (e.g. `msgpack_numpy.py`,
-  `websocket_client_policy.py`), **no `openpi_client` package dir** (diverges from openpi upstream).
-  Import them by adding that dir to `sys.path` then `import msgpack_numpy` — NOT `from openpi_client import`.
-  RL extensions (noise, prefix-rep) live in *new* modules under `src/vla/rl/` (e.g. `rl_client.py`).
-  The VLA node is now `src/vla/openpi-client/execute_openpi_rokae.py`.
-- **`/home/zj/openpi` pretraining is FROZEN.** Do not touch training code/configs. If RL serving
-  needs noise/prefix-rep endpoints, prefer a *wrapper serve script under `src/vla/rl/`* that imports
-  openpi's policy classes, rather than editing openpi's tracked files. Flag any unavoidable openpi
-  model change to the user before doing it.
-- `execute_openpi_rokae.py` (the VLA inference node) and `bag_to_h5.py`/`record.py` (recording) are
-  the working inference/recording path — reuse their code, don't regress them.
+- **VLA edits → `src/vla/` ; RL edits → `src/reinforcement_learning/hil-serl/`.** Both only READ the
+  existing ROS/shm interfaces. The ONE deliberate exception already made to the robot driver: the isolated
+  `switchServoMode_VLA` + `/arm/switch_servo_vla` service (40ms) in `src/arm` — do not regress it.
+- **`src/vla/openpi-client/` is FLATTENED** (modules directly under it, no `openpi_client` package):
+  `import msgpack_numpy` after adding that dir to `sys.path`, NOT `from openpi_client import`.
+- **`/home/zj/openpi` pretraining is FROZEN** — never touch training code/configs.
+- **HIL-SERL repo is Franka-specific**; the Rokae port (`serl_robot_infra/rokae_env/`) replaces franka_env
+  and is DECOUPLED from it (franka_env has no `__init__.py`, drags Franka HW deps).
 
-## Verified facts (don't re-derive)
+## Verified facts (don't re-derive — these bite)
 
-- **Data contract** (`[[vla-data-contract]]`): training/inference 8-dim = `[arm_1..7, gripper]`.
-  `observation.state` = actual joints = `dc.armOut`; `action` = command = `dc.armIn`. Recording is
-  already complete (both captured via DriverPVT q / q_exp). Cameras: head→`images.top`(base_0_rgb),
-  scene→`images.left`&`images.right`. 640×480 @ 30fps.
-- **Shm access from Python**: ctypes `ftok/shmget/shmat`, triple-buffer `[pos:i32][hb:i32][data×3]`,
-  write = `pos=(pos+1)%3; memmove slot; pos=nxt; hb++`. Marks: armIn=2192, armOut=2193,
-  gripperIn=2196, gripperOut=2197 (base 2178 + compat offset 14). Pattern in `execute_openpi_rokae.py`.
-- **Gripper** (`src/driver/modbus_dev/effector_task.cpp`): driver reads `shmGripperIn.gripper[0]` →
-  `clamp_binary_gripper(v)=v>=0.5?1:0`. Convention **1=open, 0=close**. `shmGripperOut.gripper[0]` is
-  already {0,1}. Joints are absolute **rad** (NOT velocity, NOT [-1,1]-normalized at the shm boundary).
-- **DSRL mechanism** (`third/dsrl_pi0`, CoRL2025): a small JAX **SAC steers pi0 by choosing the
-  diffusion noise/latent** — pi0 itself is frozen. RL action = noise vector; RL state =
-  `[joint(7), gripper(1), pi0 prefix-rep (~2024)]` + pixels. Real loop in
-  `examples/train_real.py` + `examples/train_utils_real.py`; the env only needs
-  `reset()`, `get_observation()`, `step(action_t)` (DROID `RobotEnv`, joint_velocity — we replace it).
-- **openpi DSRL gaps**: `openpi/src/openpi/policies/policy.py:infer(obs,*,noise=)` already injects noise ✓.
-  BUT `serving/websocket_policy_server.py` calls `infer(obs)` only (drops noise), there is **no
-  `get_prefix_rep`**, and the client `infer()` has no `noise` arg. These must be added on the RL side
-  (wrapper server + new RL client under `src/vla/rl/`), without editing the frozen client/openpi.
-- **rokae action semantics vs DROID**: pi0_rokae outputs absolute joint angles (rad) + gripper;
-  DROID used joint_velocity normalized to [-1,1]. So rokae `env.step` writes absolute rad to shmArmIn
-  (with a per-step delta clamp), and only the gripper is binarized at 0.5 — do NOT clip joints to [-1,1].
-- **dsrl_pi0 submodules empty**: `third/dsrl_pi0/openpi` and `LIBERO` are not cloned (0 files). Real
-  robot doesn't need LIBERO; use `/home/zj/openpi` (has the rokae checkpoint) for serving.
-- **RLinf** = a separate large distributed-RL framework; NOT on the first real-machine path. Defer.
+- **Servo path = `/arm/switch_servo_vla`** (`switchServoMode_VLA`, 40ms), used by BOTH VLA and the RL env —
+  NOT `/arm/switch_servo` (v4, 8ms). It powers on internally, so **no `/arm/clear_error` / `/arm/set_enable`
+  needed** — `switch_servo_vla {servo_mode:true}` alone. The active servo loop (`_controlThreadFunc_v2`,
+  `rt_use_control_loop_v4_`) sends `shmArmIn` **RAW** to `rtCon_->sendCommand` — NO Stage1Filter on this path;
+  smoothing = the RT controller's `setServoJoint(period,lookahead)`. Engage gotcha: a stale RtCommand mode →
+  `setRtNetworkTolerance failed: motion control mode error`; fix = disengage (servo_mode:false) then engage,
+  and turn servo OFF on exit. See `[[vla-servo-period-jitter]]`.
+- **VR teleop uses exactly ONE filter** — `lowpass_filter_left_` at `remote_plan_rokae.cpp:501`, applied to
+  EVERY shmArmIn write (teleop AND X-home): `armIn = lowpass.update(target, actual)`. It is a **velocity-
+  stateful continuous filter (NOT an EMA)** → it builds velocity and cruises → that's why VR X-home is fast.
+- **Home, two different mechanisms**:
+  - **VLA**: homes via **`/arm/set_joint`** (planned blocking move, servo OFF) then switch_servo_vla. Robust,
+    no servo needed for the home. `set_joint` takes **DEGREES** (driver does deg2rad).
+  - **RL env**: homes via a **velocity-stateful constant-speed ramp in servo** (`_ramp_to(home)`:
+    `target = actual + clip(home-actual, ±vmax·dt)`) — like VR X-home, NOT a one-shot write, NOT an EMA.
+    Needs servo actually engaged (hence the switch_servo_vla fix). Per-step control stays **raw-push**.
+- **Filter type matters — the "crawl" trap**: a position low-pass / **EMA** (`out += α(target-out)`) moves a
+  FRACTION of the remaining distance → velocity shrinks near the target → it CRAWLS (this is the 2-layer EMA
+  we removed from VLA). A **velocity-stateful filter or a fixed-step clamp does NOT crawl** (constant/cruise
+  speed). So: per-step VLA/RL = push raw (RT servo tracks); only the reset big-jump needs rate-limiting.
+- **shmArmIn single-writer conflict**: the system VR node writes shmArmIn CONTINUOUSLY whenever it runs
+  ("hold current" when idle). So RL runs WITHOUT the system VR node — the RL env owns shmArmIn; human
+  intervention = keyboard (env-owned). VR interventions would need a system hook (publish `/vr/teleop_active`
+  + only-write-when-active). See `[[rokae-realmachine-rl-hilserl]]`.
+- **Data contract** (`[[vla-data-contract]]`): 8-dim `[arm_1..7, gripper]`. `state`=actual=`dc.armOut`/q,
+  `action`=command=`dc.armIn`/q_exp. Cameras: head(D405)→`images.top`, scene→`images.left/right`. 640×480
+  color@30fps, **no depth** (head depth off for fps — so depth-based object 3D isn't available, see below).
+- **Shm from Python**: ctypes ftok/shmget/shmat, triple-buffer; marks armIn=2192, armOut=2193, gripperIn=2196,
+  gripperOut=2197. Joints are absolute **rad** at the shm boundary. Pattern reused in `rokae_env/rokae_shm.py`.
+- **Gripper** (`effector_task.cpp`): write `shmGripperIn.gripper[0]`; `v>=0.5?1:0`; **1=open, 0=close**.
+  (Caveat: user once set `GRIPPER_OPEN=0.0` in execute_openpi_rokae against this — confirm on hardware.)
+- **Hand-eye calib** (`src/calibration`, eye-in-hand D405) is DONE (~2mm). NOT needed for HIL-SERL grasp
+  (image→action end-to-end); it was for a camera→base reward path.
 
-## Phased plan (execute one step at a time, verify each)
+## RL plan — HIL-SERL (active)
 
-**P0 — RL-capable serving + client, isolated under `src/vla/rl/`.**
-Goal: be able to call `infer(obs, noise=...)` against pi0_rokae and get noise-dependent actions, plus
-fetch the pi0 prefix representation — WITHOUT touching `src/vla/openpi-client` or openpi training.
-- Write `src/vla/rl/rl_client.py`: a websocket client (subclass/copy-light of the frozen one) whose
-  `infer` packs `noise`, plus `get_prefix_rep`.
-- Write `src/vla/rl/serve_policy_rl.py`: a thin server importing openpi policy classes that (a) forwards
-  request `noise` to `policy.infer(obs, noise=)`, (b) answers a `get_prefix_rep` request. Verify whether
-  pi0 exposes a prefix/image representation; if it needs a model method, STOP and ask the user.
-- Verify: random-noise infer changes actions; prefix-rep returns a stable vector.
+Full plan + env-setup gotchas in `[[rokae-realmachine-rl-hilserl]]`. Built: `RokaeEnv` (joint-delta) +
+keyboard intervention + reward-classifier wrapper + `rokae_grasp` experiment. Env configured in conda
+`hilserl` (jax 0.4.35 GPU). Flow: dry-run env → record_demos (keyboard) → train_reward_classifier →
+run_learner + run_actor (human intervenes). Reward = image classifier, else RokaeEnv heuristic
+(gripper-closed + lifted).
 
-**P1 — `RokaeEnv` (the env), `src/vla/rl/rokae_env.py`.**
-Implements exactly the 3 methods `collect_traj` uses: `reset()` (command home via shmArmIn + settle),
-`get_observation()` (shmArmOut joints + shmGripperOut + /head,/scene images → dict with `joint_position`,
-`gripper_position`, `*_image`), `step(action_t)` (write shmArmIn 7 rad with MAX_STEP_RAD clamp +
-shmGripperIn binarized; pace at CONTROL_HZ). Reuse `execute_openpi_rokae.py` shm/camera code.
-- Add a reward hook (start: manual key / gripper-close+lift heuristic).
-- Verify with **random noise** (no learning): one clean trajectory, arm/gripper/cameras/home all sane.
+## Run prerequisites
 
-**P2 — wire dsrl_pi0 SAC to RokaeEnv.**
-Add a `rokae` branch (env name) in dsrl_pi0 (or a thin adapter under `src/vla/rl/`): rokae camera keys,
-8-dim state, `action_chunk_shape=(30, action_dim)` of pi0_rokae (noise dim follows), `run_rokae.sh`
-(remote_host/port = our pi0 server, instruction, query_freq=10). Small-step dry run: shapes, replay
-buffer, reward plumbing.
+- One-liner env: `source src/reinforcement_learning/hil-serl/env_hilserl.sh` (conda hilserl +
+  `PYTHONNOUSERSITE=1` + ROS for rclpy/arm_common).
+- Robot side (rokae conda): arm driver (has `/arm/switch_servo_vla`), effector, `rs_camera_node`.
+  **Do NOT run the system VR node during RL** (shmArmIn conflict).
+- VLA pi0 server: openpi env (`uv run` in `/home/zj/openpi`).
+- First motions: hand on e-stop, small `JOINT_SCALE`/`MAX_STEP_RAD`, tighten `JOINT_RANGE_RAD`.
 
-**P3 — real-machine online RL.** Full training with safety (e-stop, delta clamp), W&B logging.
-
-## Run prerequisites (env isolation)
-
-- rokae ROS nodes: rokae conda env via `scripts/ros_setup.sh` (sources src/common underlay + main install).
-- pi0 server: openpi env (`uv run` in `/home/zj/openpi`); for RL use the `src/vla/rl` wrapper server.
-- DSRL SAC trainer: conda `dsrl_pi0` (python 3.11, `jax[cuda12]==0.5.0`) on a GPU machine — separate env.
-- Servo enable before any motion: `/arm/clear_error → /arm/set_enable → /servo_move_enable`. First runs
-  with small `MAX_STEP_RAD` and hand on e-stop.
-
-Related memories: `[[vla-data-contract]]`, `[[downstream-vla-data-spec]]`, `[[vr-back-home-deadlock]]`
-(reset() reuses the back-home concept), `[[camera-publisher-30fps]]`.
+Related: `[[rokae-realmachine-rl-hilserl]]`, `[[vla-servo-period-jitter]]`, `[[vla-data-contract]]`,
+`[[vr-back-home-deadlock]]`, `[[rokae-camera-setup]]`, `[[vla-execution-ensembling]]`,
+`[[downstream-vla-data-spec]]`.

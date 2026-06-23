@@ -311,9 +311,20 @@ void VRHandler::processRawData(
     getPosRotFromData(data_map, false, false, VR_right_pos, VR_right_rot); // 右手
 
     // left arm progress
+    // [DIAG] button_X 溯源：在最源头打印 init_left_arm(button_X) 的上升沿与原始位 data_map(1,4)。
+    // 若"没按 X 也回 home"，这里能看到原始数据是否把 X 误读成按下(≈1.0)。
+    {
+        const bool x_now = checkKey("init_left_arm");
+        static bool s_prev_x = false;
+        if (x_now && !s_prev_x) {
+            std::cout << "[DIAG][vr_handler] button_X 上升沿(init_left_arm) raw data_map(1,4)="
+                      << data_map(1, 4) << std::endl;
+        }
+        s_prev_x = x_now;
+    }
     if (checkKey("init_left_arm")) {
         init_left_arm_ = true;
-        left_action_flag_ = false;   
+        left_action_flag_ = false;
     }else{
         init_left_arm_ = false;
     }

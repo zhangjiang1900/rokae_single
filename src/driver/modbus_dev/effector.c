@@ -12,8 +12,12 @@ Email: lizihan@openloong.net
 
 #include "modbus_dev/effector.h"
 //ls /dev/tty*
-// static const char * LEFT_EFFECTOR_PORT = "/dev/ttyTHS5";   // RS485_2
-static const char * LEFT_EFFECTOR_PORT = "/dev/ttyUSB0"; 
+// static const char * LEFT_EFFECTOR_PORT = "/dev/ttyTHS5";   // RS485_2 (Jetson onboard UART)
+// 夹爪走 WCH USB Quad-Serial(1a86:55d5) 的 CDC-ACM 口 → 是 ttyACM 不是 ttyUSB。
+// 实测 if00 = /dev/ttyACM0 上 modbus slave1@115200 有响应(0103020000b844)。
+// 用 by-id 符号链接，避免插拔/重启后 ttyACM 编号漂移(等价于 /dev/ttyACM0)。
+static const char * LEFT_EFFECTOR_PORT =
+    "/dev/serial/by-id/usb-wch.cn_USB_Quad_Serial_0123456789-if00";
 static modbus_t * p_left_ctx = NULL;
 static EffectorTarget_t left_effector_target;
 static uint16_t left_effector_mov_cmd[8] = {0, 0, 0, 0, 0, 0, 0, 0};

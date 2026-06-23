@@ -306,10 +306,11 @@ class PreviewNode(Node):
 # ──────────────────────── WebSocket recorder ────────────────────────
 class RecorderWS:
     def __init__(self, uri):
-        self.uri  = uri
-        self.loop = asyncio.new_event_loop()
-        self.ws   = None
-        self.ok   = threading.Event()
+        self.uri   = uri
+        self.loop  = asyncio.new_event_loop()
+        self.ws    = None
+        self.ok    = threading.Event()
+        self._stop = False
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
@@ -317,16 +318,26 @@ class RecorderWS:
         self.loop.run_until_complete(self._main())
 
     async def _main(self):
-        try:
-            self.ws = await websockets.connect(self.uri)
-            self.ok.set()
-            async for _ in self.ws:
-                pass
-        except Exception as e:
-            print("[ws] connection closed:", e)
-            self.ok.clear()
+        # Keep (re)connecting so record.py can be launched BEFORE `sampler`, and so it
+        # recovers automatically if the sampler node is restarted mid-session.
+        while not self._stop:
+            try:
+                self.ws = await websockets.connect(self.uri)
+                self.ok.set()
+                async for _ in self.ws:          # block until the connection drops
+                    pass
+            except Exception:
+                pass                              # sampler not up yet / dropped → retry below
+            finally:
+                self.ok.clear()
+                self.ws = None
+            if self._stop:
+                break
+            await asyncio.sleep(1.5)              # poll until the sampler node appears
 
     def _send(self, payload):
+        if self.ws is None:
+            raise RuntimeError("sampler not connected")
         fut = asyncio.run_coroutine_threadsafe(
             self.ws.send(json.dumps(payload)), self.loop)
         fut.result(timeout=10)
@@ -339,6 +350,47 @@ class RecorderWS:
     def stop(self):
         self._send({"cmd": "STOP_TELEMETRY", "mid": 2,
                     "type": "EmptyPayload", "data": {}})
+
+
+# ──────────────────────── scrollable container ────────────────────────
+class ScrollableFrame(tk.Frame):
+    """A vertically scrollable container (mouse-wheel enabled). Put content in `.inner`.
+    Used for the live camera column — three 640x480 feeds don't fit one screen."""
+
+    def __init__(self, parent, bg="#1e1e1e", width=680, height=720, **kw):
+        super().__init__(parent, bg=bg, **kw)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0,
+                                width=width, height=height)
+        vsb = tk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+
+        # bind the wheel only while the pointer is over this canvas
+        self.canvas.bind("<Enter>", self._bind_wheel)
+        self.canvas.bind("<Leave>", self._unbind_wheel)
+
+    def _bind_wheel(self, _):
+        self.canvas.bind_all("<MouseWheel>", self._on_wheel)   # Windows / macOS
+        self.canvas.bind_all("<Button-4>", self._on_wheel)     # Linux scroll up
+        self.canvas.bind_all("<Button-5>", self._on_wheel)     # Linux scroll down
+
+    def _unbind_wheel(self, _):
+        self.canvas.unbind_all("<MouseWheel>")
+        self.canvas.unbind_all("<Button-4>")
+        self.canvas.unbind_all("<Button-5>")
+
+    def _on_wheel(self, e):
+        if getattr(e, "num", None) == 4 or getattr(e, "delta", 0) > 0:
+            self.canvas.yview_scroll(-1, "units")
+        elif getattr(e, "num", None) == 5 or getattr(e, "delta", 0) < 0:
+            self.canvas.yview_scroll(1, "units")
 
 
 # ──────────────────────── main GUI ────────────────────────
@@ -358,12 +410,12 @@ class App:
         main = tk.Frame(root, bg="#1e1e1e")
         main.pack(fill="both", expand=True, padx=8, pady=8)
 
-        # ── left: live camera feeds ──
-        left = tk.Frame(main, bg="#1e1e1e")
-        left.pack(side="left", fill="both")
+        # ── left: live camera feeds (scrollable — 3 cams don't fit one screen; use wheel) ──
+        left = ScrollableFrame(main, bg="#1e1e1e", width=680, height=720)
+        left.pack(side="left", fill="y")
         self.cam_labels: dict[str, tk.Label] = {}
         for topic, title, res in CAMERAS:
-            box = tk.LabelFrame(left, text=f"{title}  {res}", fg="#4ec9b0",
+            box = tk.LabelFrame(left.inner, text=f"{title}  {res}", fg="#4ec9b0",
                                 bg="#1e1e1e", font=("Monospace", 11, "bold"))
             box.pack(side="top", padx=4, pady=4)
             lbl = tk.Label(box, bg="black")
@@ -410,10 +462,10 @@ class App:
                                   state="disabled")
         self.stop_btn.pack(side="left", padx=4)
 
-        ws_ok = rec.ok.wait(3)
-        tk.Label(right, text=f"sampler: {'connected' if ws_ok else 'not connected (sampler node running?)'}",
-                 fg="#808080", bg="#1e1e1e",
-                 font=("Monospace", 10)).pack(anchor="w", side="bottom")
+        # live status — updated every tick so the stack can be started in any order
+        self.ws_status = tk.Label(right, text="sampler: connecting…",
+                                  fg="#dcdcaa", bg="#1e1e1e", font=("Monospace", 10))
+        self.ws_status.pack(anchor="w", side="bottom")
 
         self._tick()
 
@@ -430,6 +482,15 @@ class App:
                 tkimg = ImageTk.PhotoImage(Image.fromarray(rgb))
                 lbl.configure(image=tkimg)
                 lbl.image = tkimg
+            elif not getattr(lbl, "image", None):
+                lbl.configure(text="  (waiting for stream…)  ", fg="#888888")
+
+        # sampler WS status, live (camera/joint previews self-heal via ROS discovery)
+        if self.rec.ok.is_set():
+            self.ws_status.config(text="sampler: connected ●", fg="#4ec9b0")
+        else:
+            self.ws_status.config(text="sampler: not connected — start `ros2 run sampler_py sampler`",
+                                  fg="#f14c4c")
 
         arm, grip = self.node.get_joints_gripper()
         if arm is None:

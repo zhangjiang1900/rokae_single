@@ -57,7 +57,13 @@ class OneCameraNode(Node):
         self.color_frame_id = f"{name}_color_optical_frame"
         self.depth_frame_id = f"{name}_depth_optical_frame"
 
+        # software blue-channel gain (fixes the D405 yellow cast; 1.0 = off). RealSense path only.
+        self.blue_gain = float(cfg.get("color_blue_gain", 1.0))
+
     def publish_color(self, bgr):
+        if self.blue_gain != 1.0:
+            bgr = bgr.copy()                       # frame buffer may be read-only
+            bgr[:, :, 0] = np.clip(bgr[:, :, 0] * self.blue_gain, 0, 255).astype(np.uint8)
         ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
         if not ok:
             return
@@ -265,23 +271,13 @@ def _find_v4l_color_node(serial: str):
     return mjpg_fallback
 
 
-def uvc_camera_worker(cfg: dict, startup_delay: float):
-    """Entry point for a UVC (non-RealSense) camera's process. Color-only via OpenCV/V4L2 (YUYV)."""
-    name = cfg["name"]
-    if startup_delay > 0:
-        time.sleep(startup_delay)
-
-    rclpy.init()
-    node = OneCameraNode(cfg)
-    w, h, fps = cfg["width"], cfg["height"], int(cfg.get("color_fps", CAMERA_FPS))
-
+def _open_uvc_capture(cfg: dict, w: int, h: int, fps: int, use_mjpg: bool):
+    """Re-resolve the color node by serial and open it. Returns (cap, dev) or (None, None).
+    The /dev/video* numbers shift across replug / USB reset, so we re-find the node on EVERY
+    (re)open rather than caching it."""
     dev = _find_v4l_color_node(cfg["sn"])
     if dev is None:
-        logger.error(f"[{name}] no UVC color node found for serial {cfg['sn']} (is the camera connected?)")
-        rclpy.shutdown()
-        return
-
-    use_mjpg = str(cfg.get("uvc_format", "YUYV")).upper() == "MJPG"
+        return None, None
     cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
     if use_mjpg:
         # MJPG: compressed on the USB wire (~10x less bandwidth). CONVERT_RGB=0 makes cap.read()
@@ -295,21 +291,62 @@ def uvc_camera_worker(cfg: dict, startup_delay: float):
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
     cap.set(cv2.CAP_PROP_FPS, fps)
     if not cap.isOpened():
-        logger.error(f"[{name}] failed to open {dev}")
+        cap.release()
+        return None, None
+    return cap, dev
+
+
+def uvc_camera_worker(cfg: dict, startup_delay: float):
+    """Entry point for a UVC (non-RealSense) camera's process. Color-only via OpenCV/V4L2."""
+    name = cfg["name"]
+    if startup_delay > 0:
+        time.sleep(startup_delay)
+
+    rclpy.init()
+    node = OneCameraNode(cfg)
+    w, h, fps = cfg["width"], cfg["height"], int(cfg.get("color_fps", CAMERA_FPS))
+    use_mjpg = str(cfg.get("uvc_format", "YUYV")).upper() == "MJPG"
+
+    cap, dev = _open_uvc_capture(cfg, w, h, fps, use_mjpg)
+    while cap is None and rclpy.ok():
+        logger.error(f"[{name}] no UVC color node for serial {cfg['sn']} "
+                     f"(camera connected?) — retrying in 2s")
+        time.sleep(2.0)
+        cap, dev = _open_uvc_capture(cfg, w, h, fps, use_mjpg)
+    if cap is None:
         rclpy.shutdown()
         return
     logger.info(f"[{name}] UVC {dev} (SN={cfg['sn']}) streaming {w}x{h}@{fps}fps "
                 f"[{'MJPG passthrough' if use_mjpg else 'YUYV'}] → {cfg['name']} color")
 
-    err_count = 0
+    # CRITICAL: on read failure we MUST back off. A bare `continue` busy-loops at ~1e6/s when
+    # cap.read() returns instantly (e.g. the Orbbec stream dies) — it pegs a full CPU core and
+    # floods the log (observed 1.2e8 fails / 36 MB). After REOPEN_AFTER consecutive failures the
+    # stream is treated as dead (USB hiccup / node renumber) → release and reopen.
+    REOPEN_AFTER = 30
+    fail = 0          # consecutive read failures
+    err_count = 0     # total, for throttled logging
     try:
         while rclpy.ok():
-            ok, frame = cap.read()               # cap.read() blocks at the hardware rate -> no fps gate
+            ok, frame = cap.read()               # blocks at the hardware rate when healthy -> no fps gate
             if not ok or frame is None:
+                fail += 1
                 err_count += 1
                 if err_count <= 5 or err_count % 100 == 0:
-                    logger.warning(f"[{name}] frame read failed ({err_count})")
+                    logger.warning(f"[{name}] frame read failed (consec={fail}, total={err_count})")
+                time.sleep(0.05)                 # back off — never busy-spin
+                if fail >= REOPEN_AFTER:
+                    logger.warning(f"[{name}] stream dead after {fail} fails → reopening device")
+                    cap.release()
+                    cap = None
+                    while cap is None and rclpy.ok():
+                        time.sleep(1.0)
+                        cap, dev = _open_uvc_capture(cfg, w, h, fps, use_mjpg)
+                    if cap is not None:
+                        logger.info(f"[{name}] reopened on {dev}")
+                    fail = 0
                 continue
+            fail = 0
             if use_mjpg:
                 buf = np.asarray(frame).reshape(-1)
                 if buf.size >= 2 and buf[0] == 0xFF and buf[1] == 0xD8:   # valid JPEG SOI
@@ -323,7 +360,8 @@ def uvc_camera_worker(cfg: dict, startup_delay: float):
     except KeyboardInterrupt:
         pass
     finally:
-        cap.release()
+        if cap is not None:
+            cap.release()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
@@ -337,6 +375,7 @@ def _cam_to_dict(cam) -> dict:
         "manufacturer": getattr(cam, "manufacturer", "RealSense"),
         "uvc_format": getattr(cam, "uvc_format", "YUYV"),
         "color_fps": getattr(cam, "color_fps", CAMERA_FPS),
+        "color_blue_gain": getattr(cam, "color_blue_gain", 1.0),
         "info_enable": getattr(cam, "info_enable", False),
         "width": cam.width, "height": cam.height,
         "depth_enable": cam.depth_enable,

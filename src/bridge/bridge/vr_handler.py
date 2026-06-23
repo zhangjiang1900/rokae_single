@@ -36,10 +36,8 @@ class VRHandler:
             self.udpvr_ip = "0.0.0.0"
             self.udpvr_port = 5015
 
-            # self.udpvr_ip_pub = self.config.get_value("Network_config.VR_broadcast.IP", "255.255.255.255")
-            # self.udpvr_port_pub = self.config.get_value("Network_config.VR_broadcast.Port", 9998)
-            self.udpvr_ip_pub = "192.168.114.6"
-            self.udpvr_port_pub = 4032
+            self.udpvr_ip_pub = self.config.get_value("Network_config.VR_broadcast.IP", "255.255.255.255")
+            self.udpvr_port_pub = self.config.get_value("Network_config.VR_broadcast.Port", 9998)
 
             self.udpvr_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.udpvr_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)

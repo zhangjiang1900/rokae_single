@@ -11,7 +11,13 @@
 #include "kalman_filter.h"
 #include "arm_lowfilter.h"
 #include "robot_kinematic.h"
-#include "rokae_kinematic_solver.hpp"
+// ============ IK 算法切换：二选一，取消注释你要用的那行 ============
+//   两个 .cpp 始终一起编译（符号名不冲突），切换只看下面包含了哪个头文件：
+//   [几何法] vfa7_ik_tool 走解析+连续性；  [迭代法] 头文件用宏把 vfa7_ik_tool
+//   重定向到 mink 端口的数值微分实现，上层调用零改动。
+// #include "rokae_kinematic_solver.hpp"        // [几何法] 解析法（原默认）
+#include "rokae_kinematic_solver_iter.hpp"      // [迭代法] mink 端口（当前启用）
+// ===================================================================
 #include "vr_processing/vr_handler.h"
 //#include "arm/include/rokae/robot.h"
 

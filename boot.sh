@@ -4,12 +4,12 @@ ss -ltnp | grep 5001
 
 #A
 source /opt/ros/humble/setup.bash
-source /home/zj/rokae/install/setup.bash
+source /home/zj/rokae_single/install/setup.bash
 ros2 run rokae_arm rokae_arm_driver_node_ar5
 
 #B
 source /opt/ros/humble/setup.bash
-source /home/zj/rokae/install/setup.bash
+source /home/zj/rokae_single/install/setup.bash
 
 ros2 service call /arm/set_joint arm_common/srv/SetJoints "{key: 0, start: true, joints_left: [0.0, 0.00, 0.00, 0.000, -0.00, 0.00, 0.0000], joints_right: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], zone: 0.0}"
 
@@ -31,7 +31,7 @@ python3 /home/zj/rokae/src/tools/monitor_arm_shm.py --output-stem arm_shm_monito
 
 
 source /opt/ros/humble/setup.bash
-source /home/zj/rokae/install/setup.bash
+source /home/zj/rokae_single/install/setup.bash
 cd /home/zj/rokae_single
 colcon build --packages-select bridge system rokae_arm --symlink-install
 source install/setup.bash

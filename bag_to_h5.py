@@ -9,10 +9,10 @@ Usage:
     output   : default  <bag_dir>/../../<date>_<time>.h5
 
 Structure written:
-    cameras/head/color/{data, timestamp}          JPEG bytes, ns
-    cameras/head/depth/{data, timestamp}          uint16 raw bytes, ns
-    cameras/scene/color/{data, timestamp}
-    cameras/scene/depth/{data, timestamp}
+    cameras/head/color/{data, timestamp}          JPEG bytes, ns  (D405)
+    cameras/left/color/{data, timestamp}          JPEG bytes, ns  (D435)
+    cameras/right/color/{data, timestamp}         JPEG bytes, ns  (Orbbec)
+    cameras/{head,left,right}/depth/{...}         uint16 raw bytes, ns (only if depth recorded)
     joints/timestamp                              ns  (joint/end_pos rate)
     joints/state/arm/position          (N, 7) rad  actual
     joints/state/arm/velocity          (N, 7) rad/s
@@ -24,8 +24,7 @@ Structure written:
     joints/state/end/orientation       (N, 4) wxyz
     joints/action/end/position         (N, 3)
     joints/action/end/orientation      (N, 4)
-    parameters/camera/head.json
-    parameters/camera/scene.json
+    parameters/camera/{head,left,right}.json
     metadata.json
 """
 
@@ -45,21 +44,27 @@ from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 from driver_pvt.msg import DriverPVT
 from end_pos.msg import EndPos
 
-# ─── topic constants ───
+# ─── topic constants (3 cameras: head=D405, left=D435, right=Orbbec Gemini) ───
 T_HEAD_COLOR  = "/head/color/image_raw/compressed"
 T_HEAD_DEPTH  = "/head/aligned_depth_to_color/image_raw"
-T_SCENE_COLOR = "/scene/color/image_raw/compressed"
-T_SCENE_DEPTH = "/scene/aligned_depth_to_color/image_raw"
 T_HEAD_INFO   = "/head/color/camera_info"
-T_SCENE_INFO  = "/scene/color/camera_info"
+T_LEFT_COLOR  = "/left/color/image_raw/compressed"
+T_LEFT_DEPTH  = "/left/aligned_depth_to_color/image_raw"
+T_LEFT_INFO   = "/left/color/camera_info"
+T_RIGHT_COLOR = "/right/color/image_raw/compressed"
+T_RIGHT_DEPTH = "/right/aligned_depth_to_color/image_raw"
+T_RIGHT_INFO  = "/right/color/camera_info"
 T_PVT         = "/sampler/driver_pvt"
 T_END         = "/sampler/end_pos"
 
 ARM_LIMB     = 2   # limbs[2] = left arm 7-DOF
 GRIPPER_LIMB = 7   # limbs[7] = lhand
 
-ALL_TOPICS = [T_HEAD_COLOR, T_HEAD_DEPTH, T_SCENE_COLOR, T_SCENE_DEPTH,
-              T_HEAD_INFO, T_SCENE_INFO, T_PVT, T_END]
+# depth/info may be absent (depth disabled, right has no camera_info) — empty streams are skipped.
+ALL_TOPICS = [T_HEAD_COLOR,  T_HEAD_DEPTH,  T_HEAD_INFO,
+              T_LEFT_COLOR,  T_LEFT_DEPTH,  T_LEFT_INFO,
+              T_RIGHT_COLOR, T_RIGHT_DEPTH, T_RIGHT_INFO,
+              T_PVT, T_END]
 
 
 def open_reader(bag_path: Path):
@@ -89,14 +94,15 @@ def read_all(bag_path: Path):
     return data
 
 
-def intrinsics_dict(raw_msgs: list, msg_type, cam_name: str, w: int, h: int) -> dict:
+def intrinsics_dict(raw_msgs: list, cam_name: str, w: int, h: int,
+                    manufacturer: str = "RealSense") -> dict:
     """Build camera parameter dict from the first CameraInfo message."""
     if not raw_msgs:
-        return {"manufacturer": "RealSense", "mode": cam_name, "width": w, "height": h}
+        return {"manufacturer": manufacturer, "mode": cam_name, "width": w, "height": h}
     _, raw = raw_msgs[0]
     msg: CameraInfo = deserialize_message(bytes(raw), CameraInfo)
     return {
-        "manufacturer": "RealSense",
+        "manufacturer": manufacturer,
         "mode": cam_name,
         "SN": "",
         "width": msg.width,
@@ -227,24 +233,29 @@ def decode_everything(bag_path: Path):
     """Read + decode the whole bag into a streams dict (absolute ns timestamps)."""
     raw = read_all(bag_path)
 
-    head_param  = intrinsics_dict(raw[T_HEAD_INFO],  CameraInfo, "D405", 640, 480)
-    scene_param = intrinsics_dict(raw[T_SCENE_INFO], CameraInfo, "D435", 848, 480)
+    head_param  = intrinsics_dict(raw[T_HEAD_INFO],  "D405",   640, 480, "RealSense")
+    left_param  = intrinsics_dict(raw[T_LEFT_INFO],  "D435",   640, 480, "RealSense")
+    right_param = intrinsics_dict(raw[T_RIGHT_INFO], "Gemini", 640, 480, "Orbbec")
 
     hc_ts, hc = decode_compressed(raw[T_HEAD_COLOR])
     hd_ts, hd = decode_depth(raw[T_HEAD_DEPTH])
-    sc_ts, sc = decode_compressed(raw[T_SCENE_COLOR])
-    sd_ts, sd = decode_depth(raw[T_SCENE_DEPTH])
+    lc_ts, lc = decode_compressed(raw[T_LEFT_COLOR])
+    ld_ts, ld = decode_depth(raw[T_LEFT_DEPTH])
+    rc_ts, rc = decode_compressed(raw[T_RIGHT_COLOR])
+    rd_ts, rd = decode_depth(raw[T_RIGHT_DEPTH])
 
     pvt_ts, s_arm, a_arm, s_eff, a_eff, s_vel, s_tau = decode_pvt(raw[T_PVT])
     end_ts, s_pos, s_ori, a_pos, a_ori               = decode_end_pos(raw[T_END])
 
     return {
-        "params": {"head": head_param, "scene": scene_param},
+        "params": {"head": head_param, "left": left_param, "right": right_param},
         "cameras": {
             "head/color":  (np.array(hc_ts, np.int64), hc),
             "head/depth":  (np.array(hd_ts, np.int64), hd),
-            "scene/color": (np.array(sc_ts, np.int64), sc),
-            "scene/depth": (np.array(sd_ts, np.int64), sd),
+            "left/color":  (np.array(lc_ts, np.int64), lc),
+            "left/depth":  (np.array(ld_ts, np.int64), ld),
+            "right/color": (np.array(rc_ts, np.int64), rc),
+            "right/depth": (np.array(rd_ts, np.int64), rd),
         },
         "pvt": dict(ts=pvt_ts, s_arm=s_arm, a_arm=a_arm, s_eff=s_eff,
                     a_eff=a_eff, s_vel=s_vel, s_tau=s_tau),
@@ -260,6 +271,12 @@ def write_normalize(hf, S, bag_path):
     p   = S["pvt"]
     e   = S["end"]
     n   = min(len(p["ts"]), len(e["ts"]))
+    if n == 0:
+        # No robot state recorded (sampler_driver_state / control stack wasn't running).
+        # Still write the camera streams; just skip the joints group with a clear warning.
+        print("    [warn] no /sampler/driver_pvt or /sampler/end_pos in bag — "
+              "joints group skipped (cameras only)")
+        return 0, "normalize"
     t0  = p["ts"][0]
     hf.create_dataset("joints/timestamp",               data=p["ts"][:n] - t0)
     hf.create_dataset("joints/state/arm/position",      data=p["s_arm"][:n])
@@ -330,23 +347,29 @@ def write_align(hf, S, fps: float, on_camera: bool = False):
             ds[i] = frames[si]
         print(f"    cameras/{key}: {len(frames)} → {n_grid}")
 
-    # ── joints (pvt) ──
+    # ── joints (pvt) ── nn_indices returns None for an empty stream → skip (cameras-only bag)
     p = S["pvt"]
     pidx = nn_indices(p["ts"], grid)
-    hf.create_dataset("joints/state/arm/position",      data=p["s_arm"][pidx])
-    hf.create_dataset("joints/state/arm/velocity",      data=p["s_vel"][pidx])
-    hf.create_dataset("joints/state/arm/torque",        data=p["s_tau"][pidx])
-    hf.create_dataset("joints/action/arm/position",     data=p["a_arm"][pidx])
-    hf.create_dataset("joints/state/effector/position", data=p["s_eff"][pidx])
-    hf.create_dataset("joints/action/effector/position",data=p["a_eff"][pidx])
+    if pidx is not None:
+        hf.create_dataset("joints/state/arm/position",      data=p["s_arm"][pidx])
+        hf.create_dataset("joints/state/arm/velocity",      data=p["s_vel"][pidx])
+        hf.create_dataset("joints/state/arm/torque",        data=p["s_tau"][pidx])
+        hf.create_dataset("joints/action/arm/position",     data=p["a_arm"][pidx])
+        hf.create_dataset("joints/state/effector/position", data=p["s_eff"][pidx])
+        hf.create_dataset("joints/action/effector/position",data=p["a_eff"][pidx])
 
     # ── end pose ──
     e = S["end"]
     eidx = nn_indices(e["ts"], grid)
-    hf.create_dataset("joints/state/end/position",     data=e["s_pos"][eidx])
-    hf.create_dataset("joints/state/end/orientation",  data=e["s_ori"][eidx])
-    hf.create_dataset("joints/action/end/position",    data=e["a_pos"][eidx])
-    hf.create_dataset("joints/action/end/orientation", data=e["a_ori"][eidx])
+    if eidx is not None:
+        hf.create_dataset("joints/state/end/position",     data=e["s_pos"][eidx])
+        hf.create_dataset("joints/state/end/orientation",  data=e["s_ori"][eidx])
+        hf.create_dataset("joints/action/end/position",    data=e["a_pos"][eidx])
+        hf.create_dataset("joints/action/end/orientation", data=e["a_ori"][eidx])
+
+    if pidx is None or eidx is None:
+        print("    [warn] no /sampler/driver_pvt or /sampler/end_pos in bag — "
+              "joints group skipped (cameras only)")
 
     # ── shared timeline ──
     hf.create_dataset("timestamp", data=grid - grid[0])
@@ -356,8 +379,8 @@ def write_align(hf, S, fps: float, on_camera: bool = False):
 
 def write_params_meta(hf, S, bag_path, align, algo, n_frames, fps):
     """Write the camera-parameter + metadata datasets shared by both h5 flavors."""
-    hf.create_dataset("parameters/camera/head.json",  data=json.dumps(S["params"]["head"]))
-    hf.create_dataset("parameters/camera/scene.json", data=json.dumps(S["params"]["scene"]))
+    for cam in ("head", "left", "right"):
+        hf.create_dataset(f"parameters/camera/{cam}.json", data=json.dumps(S["params"][cam]))
 
     meta = {
         "ver": "1.0.0",
