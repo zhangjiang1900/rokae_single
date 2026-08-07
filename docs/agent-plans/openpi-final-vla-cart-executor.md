@@ -41,6 +41,7 @@ that depends on `rtc_runtime.py` but no V2/V3/V4 implementation, uses the
 
 ### Phase 2: Implementation
 
+- [x] Write the detailed TDD implementation plan.
 - [ ] Write and run failing Final dependency/Servo/timing tests.
 - [ ] Create standalone Final with V4 base behavior and V5 SE(3) interpolation.
 - [ ] Remove V5 entrypoint and update direct server/docs references.
@@ -80,6 +81,7 @@ that depends on `rtc_runtime.py` but no V2/V3/V4 implementation, uses the
 |---|---|---|---|
 | 1 | Audited old-version dependencies, Servo aliases, period ownership and checkpoint config. | Read-only inspection | V5 imports V4; checkpoint and config name confirmed. |
 | 2 | Recorded the user-approved standalone Final design. | Design and ledger | Placeholder, scope, dependency and consistency review passed. |
+| 3 | Wrote the inline, TDD implementation plan with exact file ownership and validation commands. | Implementation plan and ledger | Spec coverage, placeholder, file and type-consistency review passed. |
 
 ## 7. Validation Commands
 
@@ -104,4 +106,4 @@ python3 src/vla/openpi-client/execute_openpi_rokae_final.py --help
 
 ## 9. Next Step
 
-Obtain the required written-spec review before implementation planning.
+Self-review the implementation plan, then execute Task 1 inline with a verified RED test.
