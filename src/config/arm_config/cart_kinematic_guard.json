@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "shadow_mode": true,
+  "finite_difference_step_rad": 0.000001,
+  "svd_relative_tolerance": 0.000001,
+  "max_joint_velocity_deg_s": [43.75, 43.75, 67.5, 67.5, 60.0, 60.0, 60.0],
+  "joint_velocity_safety_ratio": 1.0,
+  "joint_position_min_deg": [-178.0, -120.0, -178.0, -60.0, -178.0, -55.0, -55.0],
+  "joint_position_max_deg": [178.0, 120.0, 178.0, 145.0, 178.0, 55.0, 55.0],
+  "joint_position_margin_deg": 2.0,
+  "max_linear_reconstruction_error_mm_s": 0.5,
+  "max_angular_reconstruction_error_deg_s": 0.1,
+  "max_fk_position_error_mm": 5.0,
+  "max_fk_orientation_error_deg": 3.0
+}

@@ -1,4 +1,5 @@
 #include "remote_plan_rokae.h"
+#include "timing/period_config_provider.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,11 +15,10 @@ namespace Plan
 {
     namespace
     {
-        constexpr double kFilterDt = 0.008;
         constexpr int kArmDof = 7;
-        constexpr int kVrWriterPeriodMs = 8;
-        constexpr int kElapsedTightMs = 6;
-        constexpr int kElapsedSevereMs = 30;
+        constexpr double kElapsedSevereS = 0.030;
+        constexpr double kHomeSettleDurationS = 0.4;
+        constexpr double kHomeTimeoutDurationS = 6.0;
         constexpr double kGripperToggleThreshold = 0.5;
         constexpr std::array<double, 7> kFilterVmaxDeg = {
             175.0, 175.0, 270.0, 270.0, 240.0, 240.0, 240.0};
@@ -27,13 +27,29 @@ namespace Plan
         constexpr std::array<double, 7> kFilterJmaxDeg = {
             13000.0, 10000.0, 20000.0, 20000.0, 40000.0, 40000.0, 40000.0};
 
+        double filterPeriodS()
+        {
+            return system_timing::activeControlPeriodSeconds();
+        }
+
+        double writerPeriodS()
+        {
+            return filterPeriodS();
+        }
+
+        double elapsedTightS()
+        {
+            return filterPeriodS() * 0.75;
+        }
+
         void configure_arm_write_filter(ArmVelPlanner &filter, int joint_index, double current)
         {
-            const float tau = 0.1f;
-            const float vmax = static_cast<float>(deg2rad(kFilterVmaxDeg[joint_index] / 3.0));
-            const float amax = static_cast<float>(deg2rad(kFilterAmaxDeg[joint_index] / 3.0));
-            const float jmax = static_cast<float>(deg2rad(kFilterJmaxDeg[joint_index] / 3.0));
-            filter = ArmVelPlanner(vmax, amax, jmax, tau, static_cast<float>(kFilterDt));
+            const float tau = 0.5f;
+            const float vmax = static_cast<float>(deg2rad(kFilterVmaxDeg[joint_index] / 4.0));
+            const float amax = static_cast<float>(deg2rad(kFilterAmaxDeg[joint_index] / 4.0));
+            const float jmax = static_cast<float>(deg2rad(kFilterJmaxDeg[joint_index] / 4.0));
+            filter = ArmVelPlanner(
+                vmax, amax, jmax, tau, static_cast<float>(filterPeriodS()));
             filter.reset(static_cast<float>(current));
         }
 
@@ -142,17 +158,17 @@ namespace Plan
             return oss.str();
         }
 
-        const char *elapsed_status_string(long long elapsed_ms)
+        const char *elapsed_status_string(double elapsed_s)
         {
-            if (elapsed_ms > kElapsedSevereMs)
+            if (elapsed_s > kElapsedSevereS)
             {
                 return "SEVERE_OVERRUN";
             }
-            if (elapsed_ms > kVrWriterPeriodMs)
+            if (elapsed_s > writerPeriodS())
             {
                 return "OVERRUN";
             }
-            if (elapsed_ms >= kElapsedTightMs)
+            if (elapsed_s >= elapsedTightS())
             {
                 return "TIGHT";
             }
@@ -228,6 +244,8 @@ namespace Plan
             first_ = true;
             left_back_home_ = false;
             left_arm_at_home_ = false;
+            home_settle_cnt_ = 0;
+            home_active_cnt_ = 0;
             flag_remote_left_ = true;
             left_grab_was_active_ = false;
 
@@ -383,8 +401,9 @@ namespace Plan
                 }
             }
 
-            // [DIAG] 回 home 触发溯源：只有 init_flag(=VR button_X) 能触发回 home。
-            // 上升沿打印，确认到底是不是 X 键(或其误触)导致"没按 X 也回 home"。
+            // 回零触发：必须【边沿触发】——只在 init_flag(=VR button_X) 上升沿置位。
+            // 若按 level(X 持续判为按下)反复置位，每次命令侧完成又被重置 -> 反复 reconfigure
+            // 滤波器 -> buzzing（vr-back-home-deadlock 记录的失败教训之一）。
             {
                 static bool s_prev_init_flag = false;
                 if (left_remote_cmd_.init_flag && !s_prev_init_flag)
@@ -394,13 +413,12 @@ namespace Plan
                     for (int i = 0; i < 7; ++i)
                         std::cout << dc.armOut.left_arm_joints[i] * 180.0 / M_PI << (i < 6 ? ", " : "");
                     std::cout << "]" << std::endl;
+
+                    left_back_home_ = true;      // 仅上升沿置位
+                    home_settle_cnt_ = 0;
+                    home_active_cnt_ = 0;
                 }
                 s_prev_init_flag = left_remote_cmd_.init_flag;
-            }
-
-            if (left_remote_cmd_.init_flag)
-            {
-                left_back_home_ = true;
             }
 
             if (left_back_home_)
@@ -408,10 +426,49 @@ namespace Plan
                 //std::cout << "左臂自动回原位中!!!" << std::endl;
                 qm_.resetCache(true, false);
 
-                if (left_arm_at_home_)
+                // 命令侧到位：滤波轨迹(命令 getPosition)已到 home 的所有关节。
+                // 滤波器会 snap 到目标，故到位后 getPosition 恒等于 init -> 计数稳定累加。
+                constexpr double kHomeCmdTol = 1e-3;        // rad，命令到位容差(滤波已snap，几乎为0)
+                const int home_settle_cycles =
+                    system_timing::cyclesForDuration(
+                        kHomeSettleDurationS, filterPeriodS());
+                const int home_timeout_cycles =
+                    system_timing::cyclesForDuration(
+                        kHomeTimeoutDurationS, filterPeriodS());
+                home_active_cnt_++;
+                bool cmd_at_home = true;
+                for (int i = 0; i < 7; ++i)
                 {
+                    if (std::abs(lowpass_filter_left_[i].getPosition() - init_joint_[0][i]) > kHomeCmdTol)
+                    {
+                        cmd_at_home = false;
+                        break;
+                    }
+                }
+                home_settle_cnt_ = cmd_at_home ? (home_settle_cnt_ + 1) : 0;
+
+                // 完成：actual 进入精确阈值(精确回零) | 命令已到位并稳定(命令侧完成,接受残差) | 硬超时
+                const bool home_done =
+                    left_arm_at_home_ ||
+                    (cmd_at_home && home_settle_cnt_ >= home_settle_cycles) ||
+                    (home_active_cnt_ >= home_timeout_cycles);
+
+                if (home_done)
+                {
+                    if (!left_arm_at_home_)
+                    {
+                        std::cout << "[DIAG][back_home] 命令侧完成(接受 actual 残差) settle="
+                                  << home_settle_cnt_ << " active=" << home_active_cnt_
+                                  << " | actual-init(deg)=[";
+                        for (int i = 0; i < 7; ++i)
+                            std::cout << (dc.armOut.left_arm_joints[i] - init_joint_[0][i]) * 180.0 / M_PI
+                                      << (i < 6 ? ", " : "");
+                        std::cout << "]" << std::endl;
+                    }
                     std::cout << "--------------左臂回原位成功-----------" << std::endl;
                     left_back_home_ = false;
+                    home_settle_cnt_ = 0;
+                    home_active_cnt_ = 0;
                     std::memcpy(joints_cache_left_, dc.armOut.left_arm_joints, sizeof(joints_cache_left_));
                     std::memcpy(joints_left_exp_, dc.armOut.left_arm_joints, sizeof(joints_left_exp_));
                     qm_.updateLeftHomeRotationCorrection(dc.armOut.left_arm_joints, init_joint_[0]);
@@ -541,8 +598,9 @@ namespace Plan
             dc.gripperIn.gripper[1] = 0.0;
             dc.shmGripperIn.set(&dc.gripperIn);
            
-            // [PERF] 下面整段 V2_DEBUG 只是日志，却每 8ms 周期 std::cout 刷一大段(带 flush)，
-            // 是 "VR发布线程过载/无法维持8ms周期" 的主因，也会带来运动抖动。默认关闭；
+            // [PERF] 下面整段 V2_DEBUG 只是日志，却每 0.008 s 周期 std::cout
+            // 刷一大段(带 flush)，是 "VR发布线程过载/无法维持0.008 s周期"
+            // 的主因，也会带来运动抖动。默认关闭；
             // 需要时 export ROKAE_V2_DEBUG=1 再启动节点即可恢复。
             static const bool v2_debug_enabled = (std::getenv("ROKAE_V2_DEBUG") != nullptr);
             if (v2_debug_enabled) {
@@ -563,10 +621,10 @@ namespace Plan
                 return q;
             }();
 
-            const auto elapsed_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
+            const double elapsed_s =
+                std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - cycle_begin).count();
-            const char *elapsed_status = elapsed_status_string(elapsed_ms);
+            const char *elapsed_status = elapsed_status_string(elapsed_s);
             std::ostringstream debug_line;
             debug_line << "##############################\n"
                        << "[" << now_string_ms() << "] V2_DEBUG"
@@ -639,11 +697,12 @@ namespace Plan
                        << "current_cmd=" << fmt_joint_deg(current_cmd) << "\n"
                        << "dc.armOut.left_arm_joints=" << fmt_joint_deg_from_ptr(dc.armOut.left_arm_joints) << "\n"
                        << "arm_out_left=" << fmt_joint_deg_from_ptr(dc.armOut.left_arm_joints) << "\n"
+                       << "elapsed_s=" << elapsed_s << "\n"
                        << "elapsed_status=" << elapsed_status
-                       << " (OK:<" << kElapsedTightMs
-                       << "ms, TIGHT:" << kElapsedTightMs << "~" << kVrWriterPeriodMs
-                       << "ms, OVERRUN:>" << kVrWriterPeriodMs
-                       << "ms, SEVERE:>" << kElapsedSevereMs << "ms)\n"
+                       << " (OK:<" << elapsedTightS()
+                       << "s, TIGHT:" << elapsedTightS() << "~" << writerPeriodS()
+                       << "s, OVERRUN:>" << writerPeriodS()
+                       << "s, SEVERE:>" << kElapsedSevereS << "s)\n"
                        << "##############################";
             std::cout << debug_line.str() << std::endl;
             }  // if (v2_debug_enabled)
@@ -671,7 +730,8 @@ namespace Plan
 
             outRef.sys.msg = "remote offline, hold current joints";
             
-            if (count % 1000 == 0)
+            if (count % system_timing::cyclesForDuration(
+                    8.0, filterPeriodS()) == 0)
             {
                 std::cout << "遥操作设备不在线-remote.online: " << inRef.remote.online << std::endl;
             }

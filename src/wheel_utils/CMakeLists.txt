@@ -131,6 +131,13 @@ target_include_directories(wheel_config_example PUBLIC
 )
 target_link_libraries(wheel_config_example PRIVATE wheel_config)
 
+add_executable(period_config_check src/period_config_check.cpp)
+target_include_directories(period_config_check PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+)
+target_link_libraries(period_config_check PRIVATE wheel_config)
+
 add_executable(shm_manual_set src/share_memory/shm_manual_set.cpp)
 target_include_directories(shm_manual_set PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -172,7 +179,7 @@ install(DIRECTORY config/ # 源目录：wheel_utils/config
 )
 
 
-install(TARGETS log_example wheel_config_example
+install(TARGETS log_example wheel_config_example period_config_check
   shm_manual_set shm_manual_get
   DESTINATION lib/${PROJECT_NAME}
 )
@@ -243,6 +250,15 @@ if(BUILD_TESTING)
     $<INSTALL_INTERFACE:include>
   )
   target_link_libraries(test_wheel_config wheel_config)
+
+  ament_add_gtest(test_period_config
+    test/wheel_config/test_period_config.cpp
+  )
+  target_include_directories(test_period_config PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+  )
+  target_link_libraries(test_period_config wheel_config)
 
   ament_add_gtest(test_share_memory
     test/share_memory/test_share_memory.cpp

@@ -20,8 +20,13 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(rosidl_typesupport_cpp REQUIRED)
 find_package(bridge_common REQUIRED)
+find_package(control_profile_common REQUIRED)
+find_package(wheel_utils REQUIRED)
 
 option(ENABLE_ROKAE_MINC_TOOLS "Build optional Minc adapter tools" OFF)
+option(ENABLE_ROKAE_LEGACY_IK_TOOL
+  "Build rokae_Ik, a legacy SDK diagnostic tool that uses removed v0.5.1 IK APIs"
+  OFF)
 
 if(ENABLE_ROKAE_MINC_TOOLS)
   set(MINC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -72,20 +77,26 @@ set(ROKAE_ARM_SHM_ADAPTER_SRCS
 )
 
 #set(XCORE_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "Path to xCore SDK root")
-set(XCORE_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../xCoreSDK_Cpp-v0.5.1.ar_10" CACHE PATH "Path to xCore SDK root")
+set(XCORE_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../xCoreSDK-v0.7.1.ar_5" CACHE PATH "Path to xCore SDK root")
 set(XCORE_SDK_INCLUDE_DIR "${XCORE_SDK_ROOT}/include")
 set(XCORE_SDK_EXTERNAL_DIR "${XCORE_SDK_ROOT}/external")
 set(XCORE_SDK_LIB_DIR "${XCORE_SDK_ROOT}/lib/Linux/x86_64")
 
-set(XCORE_SDK_SHARED_LIB "${XCORE_SDK_LIB_DIR}/libxCoreSDK.so.0.5.1")
+set(XCORE_SDK_SHARED_LIB "${XCORE_SDK_LIB_DIR}/libxCoreSDK.so.0.7.1")
+set(XCORE_SDK_SHARED_SONAME_LIB "${XCORE_SDK_LIB_DIR}/libxCoreSDK.so.0")
 set(XCORE_XMATE_MODEL_LIB "${XCORE_SDK_LIB_DIR}/libxMateModel.a")
 set(XCORE_G3LOG_LIB "${XCORE_SDK_EXTERNAL_DIR}/g3log/lib/x86_64/libg3log.a")
 set(XCORE_KDL_LIB "${XCORE_SDK_EXTERNAL_DIR}/kdl/lib/x86_64/liborocos-kdl.a")
+
+if(UNIX AND EXISTS "${XCORE_SDK_SHARED_LIB}" AND NOT EXISTS "${XCORE_SDK_SHARED_SONAME_LIB}")
+  file(CREATE_LINK "libxCoreSDK.so.0.7.1" "${XCORE_SDK_SHARED_SONAME_LIB}" SYMBOLIC)
+endif()
 
 foreach(required_path
     ${WHEEL_UTILS_INCLUDE_DIR}
     ${WHEEL_UTILS_EIGEN3_INCLUDE_DIR}
     ${XCORE_SDK_SHARED_LIB}
+    ${XCORE_SDK_SHARED_SONAME_LIB}
     ${XCORE_XMATE_MODEL_LIB}
     ${XCORE_G3LOG_LIB}
     ${XCORE_KDL_LIB}
@@ -157,6 +168,7 @@ target_link_libraries(rokae_arm_driver
     Threads::Threads
   PRIVATE
     rokae_arm_shm_adapter
+    wheel_utils::wheel_config
     ${XCORE_SDK_SHARED_LIB}
     ${XCORE_XMATE_MODEL_LIB}
     ${XCORE_G3LOG_LIB}
@@ -211,9 +223,11 @@ add_executable(rokae_follow_joint_position
   ../tools/rokae_follow_joint_position.cpp
 )
 
-add_executable(rokae_Ik
-  ../tools/rokae_Ik.cpp
-)
+if(ENABLE_ROKAE_LEGACY_IK_TOOL)
+  add_executable(rokae_Ik
+    ../tools/rokae_Ik.cpp
+  )
+endif()
 
 if(ENABLE_ROKAE_MINC_TOOLS)
   add_executable(rokae_minc_adapter_test
@@ -224,7 +238,8 @@ endif()
 
 add_executable(test_fk
   ../tools/test_fk.cpp
-  src/rokae_kinematic_solver.cpp
+  ../system/src/motion/rokae_kinematic_solver.cpp
+  ../system/src/motion/rokae_kinematic_solver_iter.cpp
 )
 
 target_include_directories(test_fk
@@ -232,6 +247,8 @@ target_include_directories(test_fk
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/external
+    ${CMAKE_CURRENT_SOURCE_DIR}/../system/src/motion
+    ${CMAKE_CURRENT_SOURCE_DIR}/../system/lib
 )
 
 target_compile_definitions(test_fk
@@ -380,15 +397,17 @@ target_include_directories(rokae_follow_joint_position
     ${XCORE_SDK_EXTERNAL_DIR}/kdl/include
 )
 
-target_include_directories(rokae_Ik
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/rokae
-    ${XCORE_SDK_INCLUDE_DIR}
-    ${XCORE_SDK_EXTERNAL_DIR}
-    ${XCORE_SDK_EXTERNAL_DIR}/g3log/include
-    ${XCORE_SDK_EXTERNAL_DIR}/kdl/include
-)
+if(ENABLE_ROKAE_LEGACY_IK_TOOL)
+  target_include_directories(rokae_Ik
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/include/rokae
+      ${XCORE_SDK_INCLUDE_DIR}
+      ${XCORE_SDK_EXTERNAL_DIR}
+      ${XCORE_SDK_EXTERNAL_DIR}/g3log/include
+      ${XCORE_SDK_EXTERNAL_DIR}/kdl/include
+  )
+endif()
 
 if(ENABLE_ROKAE_MINC_TOOLS)
   target_include_directories(rokae_minc_adapter_test
@@ -462,10 +481,12 @@ target_compile_definitions(rokae_follow_joint_position
     XMATEMODEL_LIB_SUPPORTED
 )
 
-target_compile_definitions(rokae_Ik
-  PRIVATE
-    XMATEMODEL_LIB_SUPPORTED
-)
+if(ENABLE_ROKAE_LEGACY_IK_TOOL)
+  target_compile_definitions(rokae_Ik
+    PRIVATE
+      XMATEMODEL_LIB_SUPPORTED
+  )
+endif()
 
 set_target_properties(rokae_arm_driver_node_ar5 PROPERTIES
   CXX_STANDARD 20
@@ -562,14 +583,16 @@ target_link_libraries(rokae_follow_joint_position
     ${XCORE_KDL_LIB}
 )
 
-target_link_libraries(rokae_Ik
-  PRIVATE
-    Threads::Threads
-    ${XCORE_SDK_SHARED_LIB}
-    ${XCORE_XMATE_MODEL_LIB}
-    ${XCORE_G3LOG_LIB}
-    ${XCORE_KDL_LIB}
-)
+if(ENABLE_ROKAE_LEGACY_IK_TOOL)
+  target_link_libraries(rokae_Ik
+    PRIVATE
+      Threads::Threads
+      ${XCORE_SDK_SHARED_LIB}
+      ${XCORE_XMATE_MODEL_LIB}
+      ${XCORE_G3LOG_LIB}
+      ${XCORE_KDL_LIB}
+  )
+endif()
 
 if(ENABLE_ROKAE_MINC_TOOLS)
   target_link_libraries(rokae_minc_adapter_test
@@ -591,6 +614,7 @@ ament_target_dependencies(rokae_arm_driver_node_ar5
   geometry_msgs
   arm_common
   bridge_common
+  control_profile_common
 )
 
 target_link_libraries(rokae_arm_driver_node_ar5
@@ -608,8 +632,11 @@ set(_xcore_runtime_targets
   rokae_s_line
   rokae_joint_position_control
   rokae_follow_joint_position
-  rokae_Ik
 )
+
+if(ENABLE_ROKAE_LEGACY_IK_TOOL)
+  list(APPEND _xcore_runtime_targets rokae_Ik)
+endif()
 
 if(ENABLE_ROKAE_MINC_TOOLS)
   list(APPEND _xcore_runtime_targets rokae_minc_adapter_test)
@@ -626,11 +653,19 @@ foreach(_target IN LISTS _xcore_runtime_targets)
   )
 endforeach()
 
-install(TARGETS rokae_arm_wheel_shm_backend rokae_arm_shm_adapter rokae_arm_driver rokae_arm_driver_node_ar5 arm_shm_two_joint_writer arm_write_test1 arm_write_test2 arm_write_test arm_shm_v6_step_test rokae_servoj_smoke rokae_servoj_demo_7 rokae_s_line rokae_joint_position_control rokae_follow_joint_position rokae_Ik
+install(TARGETS rokae_arm_wheel_shm_backend rokae_arm_shm_adapter rokae_arm_driver rokae_arm_driver_node_ar5 arm_shm_two_joint_writer arm_write_test1 arm_write_test2 arm_write_test arm_shm_v6_step_test rokae_servoj_smoke rokae_servoj_demo_7 rokae_s_line rokae_joint_position_control rokae_follow_joint_position
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME}
 )
+
+if(ENABLE_ROKAE_LEGACY_IK_TOOL)
+  install(TARGETS rokae_Ik
+    ARCHIVE DESTINATION lib
+    LIBRARY DESTINATION lib
+    RUNTIME DESTINATION lib/${PROJECT_NAME}
+  )
+endif()
 
 if(ENABLE_ROKAE_MINC_TOOLS)
   install(TARGETS rokae_minc_adapter_test
@@ -656,5 +691,20 @@ install(PROGRAMS
   ../tools/vis_filter.py
   DESTINATION lib/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+  add_executable(test_rl_cartesian_se3_interpolator
+    test/test_rl_cartesian_se3_interpolator.cpp
+  )
+  target_include_directories(test_rl_cartesian_se3_interpolator
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${WHEEL_UTILS_EIGEN3_INCLUDE_DIR}
+  )
+  add_test(
+    NAME test_rl_cartesian_se3_interpolator
+    COMMAND test_rl_cartesian_se3_interpolator
+  )
+endif()
 
 ament_package()

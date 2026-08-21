@@ -45,6 +45,10 @@ class ArmStruct(ctypes.Structure):
         ("right_arm_joints", ctypes.c_double * 7),
         ("left_arm_cart", ctypes.c_double * 6),
         ("right_arm_cart", ctypes.c_double * 6),
+        ("elbow_left", ctypes.c_double),
+        ("elbow_right", ctypes.c_double),
+        ("elbow_left_enabled", ctypes.c_bool),
+        ("elbow_right_enabled", ctypes.c_bool),
     ]
 
 
@@ -177,7 +181,7 @@ def snapshot_lines(arm_in: ShmSnapshot, arm_out: ShmSnapshot):
     lines.append(f"time: {time.strftime('%F %T')}")
     lines.append(
         "layout: armStruct = left_arm_joints[7] + right_arm_joints[7] "
-        "+ left_arm_cart[6] + right_arm_cart[6]"
+        "+ left_arm_cart[6] + right_arm_cart[6] + elbow[2] + enabled[2]"
     )
     lines.append("note: current VR/q_wheel path mainly writes shmArmIn.left_arm_joints[7]")
     lines.append("")
@@ -837,7 +841,7 @@ if __name__ == "__main__":
         log_fp.write(f"ARM shm monitor session start: {wall_timestamp()}\n")
         log_fp.write(
             "layout=armStruct: left_arm_joints[7], right_arm_joints[7], "
-            "left_arm_cart[6], right_arm_cart[6]\n"
+            "left_arm_cart[6], right_arm_cart[6], elbow[2], enabled[2]\n"
         )
         log_fp.write("unit: joint rad in memory, deg shown in log\n")
         log_fp.write(

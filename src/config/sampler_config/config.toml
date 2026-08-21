@@ -82,12 +82,12 @@ infra2_enable = false
 infra1_topic = ""
 infra2_topic = ""
 
-# Orbbec Gemini -> "right": 第三个相机。UVC(非 RealSense)，camera_publisher 走 OpenCV/V4L2 分支，
-# 按序列号自动定位彩色节点(/dev/videoN 不稳定)。仅彩色 640x480@30(下游 VLA 不用 depth)。
+# D435 -> "right": 外部视角相机之一。已由原 Orbbec Gemini 替换为与 left 同型号的 RealSense，
+# camera_publisher 会走 pyrealsense2 分支并按序列号绑定设备。
 # 若物理左右接反，把这里 name 与上面 D435 的 name 对调即可。
 [[cameras]]
 depth_enable = false
-sn = "AY6B95F003S"
+sn = "342222071019"
 name = "right"
 color_fps = 30
 color_topic = "/right/color/image_raw/compressed"
@@ -95,16 +95,23 @@ color_compressed = true
 depth_fps = 30
 depth_topic = "/right/aligned_depth_to_color/image_raw"
 depth_compressed = false
-info_enable = false
+info_enable = true
 info_topic = "/right/color/camera_info"
 
-manufacturer = "Orbbec"
-mode = "Gemini"
+manufacturer = "RealSense"
+mode = "D435"
 width = 640
 height = 480
-# MJPG: 在 USB 线上压缩(~10x 省带宽)，让三相机在同一个 USB3 控制器上都能 30fps。
-# 直通发布(不解码/不重编码)。若要回未压缩改成 "YUYV"。
-uvc_format = "MJPG"
+
+color_auto_exposure = true
+color_exposure = 0
+color_gain = 0
+color_brightness = 0
+
+infra1_enable = false
+infra2_enable = false
+infra1_topic = ""
+infra2_topic = ""
 
 # 关节/末端数据来源: sampler_driver_state 节点把 /system_vr/get_info 转发到这两个话题
 [driver]

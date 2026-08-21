@@ -1,7 +1,7 @@
 {
   "Network_config": {
     "VR_broadcast": {
-      "IP": "192.168.113.162",
+      "IP": "192.168.114.214",
       "Port": 4032
     },
     "VR_rev": {

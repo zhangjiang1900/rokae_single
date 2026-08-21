@@ -31,9 +31,14 @@ Robot stack (arm/camera/gripper) is ready. Two goals:
   smoothing = the RT controller's `setServoJoint(period,lookahead)`. Engage gotcha: a stale RtCommand mode →
   `setRtNetworkTolerance failed: motion control mode error`; fix = disengage (servo_mode:false) then engage,
   and turn servo OFF on exit. See `[[vla-servo-period-jitter]]`.
-- **VR teleop uses exactly ONE filter** — `lowpass_filter_left_` at `remote_plan_rokae.cpp:501`, applied to
-  EVERY shmArmIn write (teleop AND X-home): `armIn = lowpass.update(target, actual)`. It is a **velocity-
-  stateful continuous filter (NOT an EMA)** → it builds velocity and cruises → that's why VR X-home is fast.
+- **VR teleop uses exactly ONE filter** — `lowpass_filter_left_[7]` = **`ArmVelPlanner`** (vel/accel/jerk-
+  limited planner, `arm_vel_planner.hpp`), applied to EVERY shmArmIn write (teleop AND X-home) at
+  `remote_plan_rokae.cpp:517`: `armIn = planner.update(target, actual)`, configured `tau=0.1`. **GOTCHA
+  (fixed 2026-06-24)**: the velocity line was `desired_velocity = err` (gain 1/s ≈ tau=1s) instead of the
+  intended `err / tau_` (gain 10/s) → velocity ∝ error → **X-home crawled ~1–2 s on the final approach** and
+  teleop lagged ~1 s. Restored `err / tau_` → home ~10× faster + tighter teleop, still smooth (vmax/braking/
+  jerk limits intact, so NOT the snap/epsilon hack that vibrated before). The planner DOES snap-to-target at
+  `|err|≤1e-4 ∧ |vel|≤2e-3`; back-home "done" is the separate `epsilon_=0.025 rad` (1.43°) actual check.
 - **Home, two different mechanisms**:
   - **VLA**: homes via **`/arm/set_joint`** (planned blocking move, servo OFF) then switch_servo_vla. Robust,
     no servo needed for the home. `set_joint` takes **DEGREES** (driver does deg2rad).
@@ -57,6 +62,37 @@ Robot stack (arm/camera/gripper) is ready. Two goals:
   (Caveat: user once set `GRIPPER_OPEN=0.0` in execute_openpi_rokae against this — confirm on hardware.)
 - **Hand-eye calib** (`src/calibration`, eye-in-hand D405) is DONE (~2mm). NOT needed for HIL-SERL grasp
   (image→action end-to-end); it was for a camera→base reward path.
+
+## VR teleop IK + realtime build (verified this session — these bite hard)
+
+- **Live teleop IK call = `qwheel_motion.cpp:344` `vfa7_ik_tool(tf_new, q_seed, arm)` → `VFA7IKSolution`**
+  (FK at `:317`). Solver = `src/system/src/motion/rokae_kinematic_solver.{hpp,cpp}` (geometric/analytic).
+  On IK FAIL it `return false` and **does NOT write q_end → upper layer HOLDS `joints_left_exp_`** (last
+  target). `q_seed = dc.armOut` = current actual joints, used ONLY as the IK seed, never as the fallback.
+- **Two interchangeable IK solvers now.** New iterative (mink port) drop-in:
+  `rokae_kinematic_solver_iter.{hpp,cpp}` — same `vfa7_ik_tool` API via a **header macro alias**
+  (`#define vfa7_ik_tool vfa7_iter_ik_tool`), reuses the geometric FK (so mount/tool frames identical),
+  verified pose-correct vs geometric (2000/2000, <1e-4 mm). **Switch = toggle the `#include` in
+  `qwheel_motion.h`** (geometric vs `_iter`). Both `.cpp` auto-globbed, distinct symbols → no link conflict.
+- **`-O2` IS MANDATORY for `src/system`** (now forced in `system/CMakeLists.txt`: `add_compile_options(-O2)`
+  `+ NDEBUG`). It defaulted to **`-O0`** (no `CMAKE_BUILD_TYPE`, colcon passes none). At `-O0`, Eigen is
+  catastrophic: iterative IK = **5.3 ms/call** → blows the 8 ms VR loop (`VR发布线程过载, 无法维持8ms周期`).
+  At `-O2` the same call = **47 µs** (114×). This was THE cause of teleop jitter, not the algorithm. Arm
+  driver is likely also `-O0` (geometric survives at 0.84 ms, but consider `-O2`).
+- **`Matrix.ldlt()` won't COMPILE** with the bundled `src/system/lib/Eigen` under C++20 (`LDLT.h` `operator==`
+  rewritten-candidate error). Use `partialPivLu()` / `llt()` / QR. (Both iterative solvers use partialPivLu.)
+- **`V2_DEBUG`** (`remote_plan_rokae.cpp`) `std::cout`-dumped a multi-KB block **every 8 ms cycle** → also
+  overloaded the loop. Now gated behind env `ROKAE_V2_DEBUG` (default OFF; set =1 to restore).
+- **Back-home triggers ONLY on X** (`init_flag ← button_X ← data_map(1,4)`; `remote_plan_rokae.cpp:~387`).
+  There is **no auto-"exceed-position → home"** feature; IK fail just holds. The "no-X home" was the stale
+  geometric binary. `[DIAG]` logs added at the X / back_home / IK-fail points to catch spurious button_X.
+- **Build/run traps**: `ros2 run` launches the `install→build` symlink; **after building, verify
+  `build/system/system_node_vr` mtime is newer than your edits** (we found it 17 days stale — a failed/skipped
+  build silently keeps the old binary). And `std::cout` goes to the **terminal, NOT `~/.ros/log`** (that only
+  holds `RCLCPP_*`) — pipe stdout to a file to inspect.
+- **X-home slow tail — RESOLVED (2026-06-24)**: root cause was the `ArmVelPlanner` velocity line `= err`
+  (gain 1) instead of `= err / tau_` (gain 10); restored it (details in the filter fact above). Smooth gain
+  restore, not the snap/epsilon approach that vibrated before.
 
 ## RL plan — HIL-SERL (active)
 

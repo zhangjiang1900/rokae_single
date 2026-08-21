@@ -97,10 +97,11 @@ namespace QWheel
     struct robotInfoStruct
     {
         // arm
-        double arm_pose_left[7];
-        double arm_pose_left_exp[7];
-        double arm_pose_right[7];
-        double arm_pose_right_exp[7];
+        double arm_pose_left[6];
+        double arm_pose_left_exp[6];
+        double arm_pose_right[6];
+        double arm_pose_right_exp[6];
+        
         double arm_pose_quat_left[7];
         double arm_pose_quat_left_exp[7];
         double arm_pose_quat_right[7];

@@ -1,0 +1,57 @@
+{
+  "schema_version": 2,
+  "revision": "owner-only-schema-v2-cart-filter-split-2026-08-06",
+  "arm": {
+    "vr_joint": {
+      "sdk": {"servo_period_s": 0.008, "lookahead_s": 0.008, "gain": 0.0}
+    },
+    "vr_cart": {
+      "sdk": {"servo_period_s": 0.03333333333333333, "lookahead_s": 0.03333333333333333, "gain": 0.0}
+    },
+    "vla_joint": {
+      "sdk": {"servo_period_s": 0.008, "lookahead_s": 0.008, "gain": 0.0}
+    },
+    "vla_cart": {
+      "sdk": {"servo_period_s": 0.04, "lookahead_s": 0.04, "gain": 0.0}
+    },
+    "rl_joint": {
+      "sdk": {"servo_period_s": 0.008, "lookahead_s": 0.008, "gain": 0.0}
+    },
+    "rl_cart": {
+      "sdk": {"servo_period_s": 0.02, "lookahead_s": 0.02, "gain": 0.0}
+    },
+    "cartesian": {
+      "sdk": {"servo_period_s": 0.008, "lookahead_s": 0.008, "gain": 0.0}
+    },
+    "runtime": {
+      "state_receive_period_s": 0.001,
+      "state_publish_period_s": 0.008
+    }
+  },
+  "system": {
+    "vr_joint": {"control_period_s": 0.008},
+    "vr_cart": {"control_period_s": 0.03333333333333333},
+    "vla_joint": {"control_period_s": 0.008},
+    "vla_cart": {"control_period_s":  0.03333333333333333},
+    "rl_joint": {"control_period_s": 0.008},
+    "rl_cart": {"control_period_s": 0.02},
+    "cartesian": {"control_period_s": 0.008}
+  },
+  "vla": {
+    "inference": {
+      "action_period_s": 0.03333333333333333,
+      "joint_writer_period_s": 0.008,
+      "cart_writer_period_s": 0.008,
+      "interpolation_period_s": 0.008
+    }
+  },
+  "rl": {
+    "inference": {
+      "transition_period_s": 0.1
+    },
+    "data_transformer": {
+      "demo_transition_period_s": 0.1,
+      "classifier_sample_period_s": 0.1
+    }
+  }
+}

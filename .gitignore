@@ -38,6 +38,11 @@ third/*
 build/*
 
 docs
+# Codex task ledgers are project memory and should be trackable.
+!docs/
+docs/*
+!docs/agent-plans/
+!docs/agent-plans/**
 install
 log
 logs
@@ -65,3 +70,61 @@ _rokae_log_
 .planning
 
 __pycache__
+
+# Python/test/tool caches
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.cache/
+
+# Generated logs, reports, and temporary output
+*.log
+/output/
+/tmp/
+/fig_*.png
+
+# Robot recordings and generated dataset artifacts
+**/bag/
+*.bag
+*.db3
+*.h5
+*.hdf5
+*.pkl
+*.npy
+*.npz
+*.parquet
+*.arrow
+*.tfrecord
+*.tar
+
+# ML checkpoints, weights, replay buffers, and collected training data
+**/checkpoint/
+**/checkpoints/
+**/checkpoint_*/
+**/*_checkpoint/
+**/*_checkpoint_*/
+**/*_ckpt/
+**/*_ckpt_*/
+**/classifier_data/
+**/classifier_data_*/
+**/online_replay/
+**/train_record_data/
+**/train_record_data_*/
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# Local upstream repositories (keep their independent Git history out)
+/src/franka/RLinf/
+/src/franka/serl_franka_controllers/
+/src/reinforcement_learning/expo-ft/
+
+# Generated binaries from the locally unpacked xCore SDK
+/src/xCoreSDK-v0.7.1.ar_5/lib/
+/src/xCoreSDK-v0.7.1.ar_5/external/*/lib/
+
+# Locally compiled test executable (source is test_fk.cpp)
+/src/tools/test_fk

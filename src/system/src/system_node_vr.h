@@ -2,6 +2,8 @@
 
 #include "arm_common/msg/arm_info.hpp"
 #include "bridge_common/msg/bridge_info.hpp"
+#include "control_profile_common/msg/control_profile.hpp"
+#include "plan/cartesian_servo_home_coordinator.hpp"
 #include "effector_common/msg/effector_info.hpp"
 #include "gripper_common/msg/gripper_info.hpp"
 #include "qwheel_data.h"
@@ -9,6 +11,7 @@
 #include "rclcpp/qos.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "remote_common/msg/vp_control.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "system.h"
 #include "system_common/msg/error_pair.hpp"
 #include "system_common/msg/system_info.hpp"
@@ -20,6 +23,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 class SystemNodeVr : public rclcpp::Node
@@ -52,7 +56,10 @@ private:
     std::thread client_executor_thread_;
 
     rclcpp::Publisher<system_common::msg::SystemInfo>::SharedPtr system_info_pub_;
+    rclcpp::Publisher<control_profile_common::msg::ControlProfile>::SharedPtr
+        control_profile_pub_;
     rclcpp::Publisher<remote_common::msg::VpControl>::SharedPtr vr_state_pub_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr vr_teleop_active_pub_;
     std::shared_ptr<system_common::msg::SystemInfo> system_info_msg_;
     system_common::msg::ErrorPair err_pair_;
 
@@ -74,6 +81,15 @@ private:
     std::atomic<bool> is_running_{false};
     rclcpp::Clock::SharedPtr clock_;
     int temp_step_ = 0;
+    int remote_ctrl_mode_ = 4;
+    double system_period_s_ = 0.0;
+    std::string period_profile_;
+    std::unique_ptr<cartesian_home::CartesianServoHomeCoordinator>
+        cartesian_home_coordinator_;
+    bool cartesian_home_prev_x_ = false;
+    bool cartesian_home_x_pressed_ = false;
+    bool cartesian_home_lb_pressed_ = false;
+    bool cartesian_home_wait_release_ = false;
 
     double left_arm_exp_joints_[7] = {0.0};
     double right_arm_exp_joints_[7] = {0.0};

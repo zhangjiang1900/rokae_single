@@ -65,10 +65,16 @@ without the arm node:
 - **Phase 1 — arm facade (this commit): `sim_arm_services.py`.** Validate with a joint-space writer
   (VLA-style push to shmArmIn) + `ros2 service call /arm/switch_servo_vla` + `ros2 topic echo
   /arm/get_info`. No cameras, no VR yet.
-- **Phase 2 — sim cameras.** Add head + scene cameras to the Isaac scene; publish `CompressedImage`
-  on `/head/color/image_raw/compressed` & `/scene/color/image_raw/compressed` (640×480, 30 fps) via
-  `isaacsim.ros2.bridge`. Env note: the C++ ROS2 bridge needs ROS2 libs (ROS_DISTRO + ros LD path)
-  but Python's `PYTHONPATH` must stay clean (warp/numpy segfault). Unblocks recording + VLA + RL obs.
+- **Phase 2 — sim cameras. [code DONE; needs a GPU/Isaac run to tune]** Instead of the C++
+  `isaacsim.ros2.bridge` (drags ROS into Isaac-python → warp/rclpy segfault), images cross the
+  boundary via SHM, mirroring the arm: `rokae_isaaclab_bridge.py --cameras --enable_cameras` renders
+  head/left/right and `ImageChannel.write_rgb`s raw RGB to shm (marks 2201/2202/2203); the ROS-side
+  `sim_camera_publisher.py` reads + republishes `CompressedImage` on
+  `/head|/left|/right/color/image_raw/compressed` (640×480, BGR jpeg — byte-compatible with the real
+  `rs_camera_node`, so recording/VLA/RL consume sim images UNCHANGED). VERIFIED offline: ImageChannel
+  round-trip (pixels + seq) and all-file syntax. UNVERIFIED (needs GPU): camera prim poses/`rot`,
+  making `head` wrist-mounted (eye-in-hand) instead of world-fixed, and the exact
+  `Camera.data.output["rgb"]` tensor shape. Unblocks recording + VLA + RL obs.
 - **Phase 3 — VLA, then RL in sim.** VLA: server + `execute_openpi_rokae.py` against sim shm+cameras.
   RL `rokae_env`: switch_servo via sim_arm_services, servo-ramp home (bridge follows), image reward.
   `pose_left` for the heuristic reward needs FK — provide EE pose from the bridge (sim knows the TCP

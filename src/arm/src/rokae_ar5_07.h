@@ -7,7 +7,11 @@
 #include "share_memory/data_center.h"
 #include "rokae/utility.h"
 #include "rokae/motion_control_rt.h"
+#include "rl_cartesian_se3_interpolator.hpp"
 #include "timespec.h"
+#include "wheel_config/period_config.hpp"
+#include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <cstring>
 #include <algorithm>
@@ -24,6 +28,15 @@
 
 class AR5 {
     public:
+        struct ServoProfileStatus {
+            std::string profile;
+            double period_s;
+            bool active;
+            int mode;
+            std::string config_revision;
+            std::string config_fingerprint;
+        };
+
         std::mutex mtx;
         
         void setDriverRunLeft(bool run){
@@ -39,7 +52,7 @@ class AR5 {
         }
 
         bool isServoReadyLeft() const {
-            return is_servo_mode_left && rt_joint_servo_started_ && static_cast<bool>(rtCon_);
+            return is_servo_mode_left && rt_servo_started_ && static_cast<bool>(rtCon_);
         }
         
         bool getDriverRunLeft() const{
@@ -142,58 +155,72 @@ class AR5 {
         int login_ret = 1;
         int power_ret = 1;
         int enable_ret = 1;
-        int mode_ret = 1;
+        std::atomic<int> mode_ret{1};
         int32_t last_error_id_ = 0;
         std::string last_error_timestamp_;
         std::string last_error_content_;
 
         //real time control
         std::shared_ptr<rokae::RtMotionControlCobot<7>> rtCon_;
-        bool rt_joint_servo_started_ = false;
-        bool rt_use_control_loop_fallback_ = false;
-        bool rt_use_control_loop_v3_ = false;
-        bool rt_control_loop_v3_started_ = false;
-        bool rt_use_control_loop_v4_ = false;
-        bool rt_control_loop_v4_started_ = false;
-        bool rt_use_control_loop_v5_ = false;
-        bool rt_control_loop_v5_started_ = false;
-        bool rt_use_control_loop_v6_ = false;
-        bool rt_control_loop_v6_started_ = false;
-        bool rt_use_control_loop_v7_ = false;
-        bool rt_control_loop_v7_started_ = false;
-        std::thread rt_v5_servoj_thread_;
-        std::atomic<bool> rt_v5_servoj_thread_stop_{false};
-        std::atomic<bool> rt_v5_servoj_thread_running_{false};
+        bool rt_servo_started_ = false;
+        bool rt_joint_servo_active_ = false;
+        bool rt_vla_servo_active_ = false;
+        bool rt_cartesian_servo_active_ = false;
         std::atomic<bool> rt_switching_{false};
         std::atomic<bool> rt_state_receiving_{false};
-        std::unique_ptr<rokae::xMateModel<7>> follow_model_v3_;
-        std::unique_ptr<rokae::FollowPosition<7>> follow_position_v3_;
-        std::atomic<uint64_t> rt_v3_update_count_{0};
-        std::array<std::atomic<double>, 7> rt_v3_last_callback_cmd_{};
-        std::atomic<uint64_t> rt_v3_last_callback_seq_{0};
-        std::atomic<uint64_t> rt_v4_update_count_{0};
-        std::array<std::atomic<double>, 7> rt_v4_last_callback_cmd_{};
-        std::atomic<uint64_t> rt_v4_last_callback_seq_{0};
-        std::atomic<uint64_t> rt_v5_update_count_{0};
-        std::array<std::atomic<double>, 7> rt_v5_last_callback_cmd_{};
-        std::atomic<uint64_t> rt_v5_last_callback_seq_{0};
-        std::atomic<uint64_t> rt_v6_update_count_{0};
-        std::array<std::atomic<double>, 7> rt_v6_last_callback_cmd_{};
-        std::atomic<uint64_t> rt_v6_last_callback_seq_{0};
-        std::atomic<bool> rt_v2_callback_seen_{false};
-        std::atomic<uint64_t> rt_v2_callback_count_{0};
-        // v1 ServoJ/sendCommand 路线与 system/shm 的 8ms 目标节拍对齐。
-        double servo_period_s_ = 0.008; // 100ms，与当前 shm/control thread 节拍对齐
-        double servo_lookahead_s_ = 0.008;  // 参考官方 servoj_demo: lookahead = 3 * period
-        double servo_kp_ = 0.0;  // 参考官方 servoj_demo，避免跟随过软导致长期积累再追赶
+        using PeriodProfile = wheel_utils::wheel_config::PeriodConfig::Profile;
+        std::array<wheel_utils::wheel_config::ServoSdkTiming,
+            wheel_utils::wheel_config::PeriodConfig::kProfileCount>
+            servo_profiles_{};
+        std::chrono::steady_clock::duration state_receive_period_{};
+        mutable std::mutex control_profile_mtx_;
+        std::string active_servo_profile_{"none"};
+        double active_servo_period_s_{0.0};
+        std::string period_config_revision_;
+        std::string period_config_fingerprint_;
+        // Loaded once from period_config.json before any servo mode is enabled.
+        double servo_period_s_ = 0.0;
+        double servo_lookahead_s_ = 0.0;
+        double servo_gain_ = 0.0;
 
-        // VLA 伺服模式专用周期：匹配 VLA ~33ms 推理节拍，避免 8ms 下 "冲到目标即停" 的 30Hz 抖动。
-        // 仅 switchServoMode_VLA 使用，绝不影响 v4 / VR。
-        double servo_period_vla_s_ = 0.04;     // 40ms (25Hz)，需与 execute_openpi_rokae.py CONTROL_HZ 配对
-        double servo_lookahead_vla_s_ = 0.08;  // 2 * period，平滑 30Hz 目标之间的插值
-        // 控制线程当前生效的下发周期（秒）。默认 = servo_period_s_(8ms)，v4/VR 不变；
-        // 仅 switchServoMode_VLA 启用时改为 servo_period_vla_s_，禁用时还原。
-        std::atomic<double> rt_active_servo_period_s_{0.008};
+        // Cartesian ServoL only: getJointPos() expects a flange pose, while
+        // ServoL commands contain the configured TCP/end pose in base.
+        std::array<double, 16> rt_tcp_to_flange_tf_{
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0};
+        std::array<double, 16> rt_last_safe_cart_tf_{};
+        double rt_last_safe_cart_elbow_ = 0.0;
+        bool rt_has_last_safe_cart_ = false;
+
+        // VLA joint ServoJ has its own second-based central timing profile.
+        // Python-side VLA executors can still update the shared-memory target at a
+        // lower policy cadence (for example 30 Hz chunk playback), while this RT
+        // loop continuously tracks the latest target.
+        double servo_period_vla_s_ = 0.0;
+        double servo_lookahead_vla_s_ = 0.0;
+        double servo_kp_vla_ = 0.0;
+
+        double servo_period_rl_s_ = 0.0;
+        double servo_lookahead_rl_s_ = 0.0;
+        double servo_kp_rl_ = 0.0;
+        double rl_transition_period_s_ = 0.1;
+        bool rt_rl_cart_interpolation_enabled_ = true;
+        rokae_arm::RlCartesianSe3Interpolator rt_rl_cart_interpolator_{0.1};
+        std::uint64_t rt_rl_cart_send_count_ = 0;
+        std::uint64_t rt_rl_cart_retarget_count_ = 0;
+        std::uint64_t rt_rl_cart_ik_reject_count_ = 0;
+        std::uint64_t rt_rl_cart_shadow_allow_count_ = 0;
+        std::uint64_t rt_rl_cart_cycle_overrun_count_ = 0;
+
+        void selectVrJointProfile(PeriodProfile profile);
+        void selectDirectJointProfile(PeriodProfile profile);
+        void selectCartesianProfile(PeriodProfile profile);
+        bool switchServoModeVrJointImpl(bool servo_mode);
+        bool switchServoModeDirectJointImpl(bool servo_mode);
+        bool switchServoModeCartesianImpl(bool servo_mode);
+
 
         std::atomic<bool> is_servo_mode_{false};      // 实时循环只读的伺服模式标志
         std::atomic<int> servo_mode_mask_{0};  // bit0=left, bit1=right
@@ -208,10 +235,9 @@ class AR5 {
         // static void *threadFuncSetJoint(void *arg);
         // static void *threadFuncGetJoint(void *arg);
         static void *threadFuncControl(void *arg);
-        void *_controlThreadFunc();  // 修改函数名
-        void *_controlThreadFunc_v2();
-        void *_controlThreadFunc_v4();
-        void *_controlThreadFunc_v3();
+        void *_controlThreadFunc_joint();
+        void *_controlThreadFunc_VLA();
+        void *_controlThreadFunc_Cas();
         bool _start();
         bool clearError();
         bool holdOnArm();
@@ -219,22 +245,23 @@ class AR5 {
         int getLoginResult() const { return login_ret; }
         int getPowerResult() const { return power_ret; }
         int getEnableResult() const { return enable_ret; }
-        int getServoMode() const { return mode_ret; }
+        int getServoMode() const { return mode_ret.load(); }
+        ServoProfileStatus getControlProfileStatus() const;
         bool updateRobStatus_left();
         bool updateRobStatus_right();
         bool getError();
 
         bool enableMunip();
         bool disableMunip();
-        bool switchServoMode(bool servo_mode);
-        bool switchServoMode_v2(bool servo_mode);
-        bool switchServoMode_v3(bool servo_mode);
-        bool switchServoMode_v4(bool servo_mode);
-        bool switchServoMode_v5(bool servo_mode);
-        bool switchServoMode_v6(bool servo_mode);
-        bool switchServoMode_v7(bool servo_mode);
-        bool switchServoMode_VLA(bool servo_mode);  // v4 同款逻辑，专用 40ms 周期匹配 VLA 推理节拍
-        bool switchServoMode_RL(bool servo_mode);   // RL 调试专用，暂同 v4(8ms)，独立改不影响 v4/VLA
+        bool switchServoMode_vr(bool servo_mode);
+        bool switchServoMode_VLA(bool servo_mode);
+        bool switchServoMode_RL(bool servo_mode);
+        bool switchServoModeVrJoint(bool servo_mode);
+        bool switchServoModeVrCart(bool servo_mode);
+        bool switchServoModeVlaJoint(bool servo_mode);
+        bool switchServoModeVlaCart(bool servo_mode);
+        bool switchServoModeRlJoint(bool servo_mode);
+        bool switchServoModeRlCart(bool servo_mode);
 
         bool setJoint_left(const std::vector<float> &JointPos, bool block);
         bool setJoint_right(const std::vector<float> &JointPos, bool block);
@@ -276,7 +303,6 @@ class AR5 {
             std::vector<float> &actQuatVel,
             std::error_code &ec
         );
-        bool ensureServoModeByCommandFlag(bool servo_command, int robot_index, std::string & error_msg);
         bool getMotorCommand(std::vector<float> &cmdJointVel, 
             std::vector<float> &cmdQuatVel,
             std::error_code &ec
@@ -288,13 +314,6 @@ class AR5 {
 
         bool setSpeed(const std::vector<float> &vel_cart, const std::vector<float> &acc_cart,
                     const std::vector<float> &vel_joint, const std::vector<float> &acc_joint);
-
-        float calCartesionDistances(
-            const std::vector<float> &currentLeft,
-            //const std::vector<float> &currentRight,
-            const std::vector<float> &desiredLeft
-            //const std::vector<float> &desiredRight
-        );
 
         float calJointsDistances(
             const std::vector<float> &currentLeft,

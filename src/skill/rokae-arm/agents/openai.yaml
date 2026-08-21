@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rokae Arm"
+  short_description: "Rokae single-arm AR5 servo thread and mode notes."
+  default_prompt: "Use this skill when changing or debugging Rokae single-arm AR5 servo mode/thread selection in rokae_single."

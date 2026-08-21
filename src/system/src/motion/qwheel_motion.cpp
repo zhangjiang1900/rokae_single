@@ -267,6 +267,25 @@ bool QWheelMotion::isJointDiff(double q_base[7], double q_input[7])
     return true;
 }
 
+#if 0
+// Unused unfinished Cartesian helper. Keep it out of the build until its API
+// and units are defined in qwheel_motion.h.
+bool QWheelMotion::isJointDiff_cart(double q_base[6], double q_input[6])
+{
+    double EPSILON = 0.1;
+    for (int i = 0; i < 6; ++i)
+    {
+        double diff = std::abs(q_base[i] - q_input[i]);
+        if (diff >= EPSILON)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+
 Matrix4d QWheelMotion::getDeltaVR(ArmDelta &remote_cmd, bool arm_side)
 {
     Matrix4d tf_delta_vr;
@@ -388,6 +407,28 @@ bool QWheelMotion::quatIK_rokae(ArmDelta &remote_cmd, double q_now[7], double q_
     vector_to_double(q_target, q_end);
     return true;
 }
+
+#if 0
+// Unused unfinished Cartesian helper. RemotePlanRokaeCasTestClass composes
+// Cartesian targets directly from getDeltaVR() and does not call this method.
+bool QWheelMotion::quatIK_Cas_rokae(ArmDelta &remote_cmd, double cart_now[6], double cart_end[6], double cart_cache[7], bool arm_side)
+{
+    Matrix4d tf_q_cache = cart_now;
+    Matrix4d tf_delta_vr = getDeltaVR(remote_cmd, arm_side);
+
+    Eigen::Matrix3d R_cache = tf_q_cache.block<3, 3>(0, 0);
+    Eigen::Vector3d t_cache = tf_q_cache.block<3, 1>(0, 3);
+    Eigen::Matrix3d R_delta_vr = tf_delta_vr.block<3, 3>(0, 0);
+    Eigen::Vector3d t_delta_vr = tf_delta_vr.block<3, 1>(0, 3);
+
+    Matrix4d tf_new = Matrix4d::Identity();
+    tf_new.block<3, 3>(0, 0) = R_cache * R_delta_vr;
+    tf_new.block<3, 1>(0, 3) = t_cache + t_delta_vr;
+
+    cart_end = matrixToCart(tf_new); //x,y,z,rx,ry,rz
+    return true;
+}
+#endif
 
 // 位置、当前角度、计算角度、左右臂
 bool QWheelMotion::quatIK(ArmDelta &remote_cmd, double q_now[7], double q_end[7], double q_cache[7], bool arm_side)

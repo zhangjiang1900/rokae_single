@@ -19,6 +19,36 @@ Email: lizihan@openloong.net
 
 static EffectorNode * p_effector_node = nullptr;
 
+namespace
+{
+std::string describe_left_effector_error(uint16_t error_info)
+{
+  std::string desc;
+  auto add = [&desc](const char * name) {
+      if (!desc.empty()) {
+        desc += "|";
+      }
+      desc += name;
+    };
+  if (error_info & 0x0001) {add("min_position_limit");}
+  if (error_info & 0x0002) {add("max_position_limit");}
+  if (error_info & 0x0004) {add("trajectory_overshoot");}
+  if (error_info & 0x0008) {add("overspeed");}
+  if (error_info & 0x0010) {add("overcurrent");}
+  if (error_info & 0x0020) {add("overvoltage");}
+  if (error_info & 0x0040) {add("undervoltage");}
+  if (error_info & 0x0080) {add("overtemperature");}
+  if (error_info & 0x0100) {add("undertemperature");}
+  if (error_info & 0x0200) {add("hardware_fault");}
+  if (error_info & 0x0400) {add("not_calibrated");}
+  if (error_info & 0x0800) {add("spi_comm_fault");}
+  if (desc.empty()) {
+    desc = "unknown";
+  }
+  return desc;
+}
+}  // namespace
+
 EffectorNode::EffectorNode(const rclcpp::NodeOptions & options)
 : Node("effector_node", options), dc(Data::dataCenterClass::instance())
 {
@@ -141,7 +171,20 @@ void EffectorNode::publish_effector_info()
       error_obj = error_mgr_->GetErrorByEnum(DriverErrorCode::kLeftEffectorFault);
       err_pair.error_code = error_obj.error_code;
       err_pair.error_msg = "Left effectors in error.";
-      WHEEL_LOG_ERROR("[Effector]:left effector in error state.");
+      static uint16_t last_logged_left_error = 0;
+      static auto last_left_error_log_time = std::chrono::steady_clock::time_point{};
+      const auto now = std::chrono::steady_clock::now();
+      const bool error_changed = p_left_status->error_info != last_logged_left_error;
+      const bool log_due =
+        now - last_left_error_log_time >= std::chrono::milliseconds(1000);
+      if (error_changed || log_due) {
+        last_logged_left_error = p_left_status->error_info;
+        last_left_error_log_time = now;
+        WHEEL_LOG_ERROR(
+          "[Effector]:left effector in error state, error_info=0x{:04X} bits={}",
+          p_left_status->error_info,
+          describe_left_effector_error(p_left_status->error_info));
+      }
       msg.error_map.push_back(err_pair);
     }
 

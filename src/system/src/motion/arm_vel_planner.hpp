@@ -71,9 +71,12 @@ public:
 
     // ========== 2. 一阶低通滤波产生期望速度 ==========
     // 公式： desired_velocity = (target - pos) / tau
-    // 相当于一个纯比例控制，但比例系数 = 1/tau，避免了传统 P 控制的无谓超调。
-    // float desired_velocity = err / tau_;
-    float desired_velocity = err;
+    // 相当于一个纯比例控制，比例系数 = 1/tau。
+    // 注意：之前误把它改成 desired_velocity = err（等效 tau=1s，增益仅 1/s），
+    // 导致接近目标时速度∝err 衰减极慢 —— 按 X 回 home 收尾最后一点要爬 1~2s。
+    // 现恢复成按配置的 tau_(=0.1, 增益 10/s)。速度仍受下面 vmax/braking/jerk 限制，
+    // 故收尾快约 10× 且平滑不抖；遥操作跟随也更紧（位置延迟从 ~1s 降到 ~0.1s）。
+    float desired_velocity = err / tau_;
 
     // 速度限幅
     desired_velocity = std::clamp(desired_velocity, -max_velocity_, max_velocity_);

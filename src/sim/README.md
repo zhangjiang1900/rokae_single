@@ -30,7 +30,17 @@ at HOME, and every physics step: read shmArmIn → joint position targets → st
    ```
    The sim arm's joint_1 should swing; shmArmOut tracks the command.
 
-3. Or read with the existing tool: `python src/tools/monitor_arm_shm.py` (reads shmArmOut).
+3. **Read-only command test** (Isaac reads shmArmIn, writes no shared memory):
+   ```bash
+   cd /home/zj/IsaacLab
+   ./isaaclab.sh -p /home/zj/rokae_single/src/sim/rokae_isaaclab_bridge.py -test_traj
+   ```
+   In this mode the bridge attaches to the existing `shmArmIn` created by the real arm driver and
+   drives the Isaac arm from the same joint commands. It does not create or write `shmArmOut`,
+   `shmGripperIn`, or `shmGripperOut`, so the real arm keeps ownership of feedback. The default
+   read/physics rate is 125 Hz (8 ms); override with `--test-traj-hz`.
+
+4. Or read with the existing tool: `python src/tools/monitor_arm_shm.py` (reads shmArmOut).
 
 ## Notes / likely iteration points
 - **Mesh resolution**: the URDF uses `package://AR5-..._description/meshes/*.stl`. If conversion can't

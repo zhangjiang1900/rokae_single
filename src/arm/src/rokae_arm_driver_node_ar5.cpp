@@ -3,6 +3,7 @@
 #include "rokae_vr_sim_udp_samples.h"
 #include "rokae_kinematic_solver.hpp"
 #include "rokae/planner.h"
+#include "wheel_config/period_config.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <future>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace
@@ -50,6 +52,21 @@ constexpr std::array<double, kArmDof> kFilterAmaxDeg = {
     1300.0, 1000.0, 2500.0, 2500.0, 5000.0, 5000.0, 5000.0};
 constexpr std::array<double, kArmDof> kFilterJmaxDeg = {
     13000.0, 10000.0, 20000.0, 20000.0, 40000.0, 40000.0, 40000.0};
+
+float cartesian_distance(const std::vector<float> &current_left,
+                         const std::vector<float> &desired_left)
+{
+    if (current_left.size() < 3 || desired_left.size() < 3) {
+        return std::numeric_limits<float>::infinity();
+    }
+
+    float sum_sq = 0.0f;
+    for (size_t i = 0; i < 3; ++i) {
+        const float diff = current_left[i] - desired_left[i];
+        sum_sq += diff * diff;
+    }
+    return std::sqrt(sum_sq);
+}
 
 struct ArmNodeLocalIKSolution
 {
@@ -680,107 +697,7 @@ bool extract_left_vr_pose(const std::vector<float> &raw_data,
     return true;
 }
 
-struct VrPoseDebug
-{
-    bool valid = false;
-    Eigen::Vector3d raw_pos_m = Eigen::Vector3d::Zero();
-    Eigen::Matrix3d raw_rot = Eigen::Matrix3d::Identity();
-    Eigen::Vector3d vrhandler_pos_m = Eigen::Vector3d::Zero();
-    Eigen::Matrix3d vrhandler_rot = Eigen::Matrix3d::Identity();
-    Eigen::Vector3d raw_delta_mm = Eigen::Vector3d::Zero();
-    Eigen::Vector3d vrhandler_delta_mm = Eigen::Vector3d::Zero();
-};
 
-VrPoseDebug make_vr_pose_debug(const std::vector<float> &raw_data,
-                               const Eigen::Vector3d &anchor_raw_pos_m,
-                               const Eigen::Vector3d &anchor_vrhandler_pos_m)
-{
-    VrPoseDebug debug;
-    if (raw_data.size() != 48u * 7u) {
-        return debug;
-    }
-
-    Eigen::Map<const Eigen::Matrix<float, 48, 7, Eigen::RowMajor>> data_map(raw_data.data());
-    Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
-    transform(0, 3) = static_cast<double>(data_map(0, 0));
-    transform(1, 3) = static_cast<double>(data_map(0, 1));
-    transform(2, 3) = static_cast<double>(data_map(0, 2));
-
-    Eigen::Vector4d quat;
-    quat << static_cast<double>(data_map(0, 3)),
-        static_cast<double>(data_map(0, 4)),
-        static_cast<double>(data_map(0, 5)),
-        static_cast<double>(data_map(0, 6));
-    quat[1] *= -1.0;
-    quat[2] *= -1.0;
-    quat[3] *= -1.0;
-
-    transform.block<3, 3>(0, 0) = quat_vector_to_rotation_matrix(quat);
-    const Eigen::Matrix4d transformed = transform_vr_matrix(transform);
-
-    debug.valid = true;
-    debug.raw_pos_m = transform.block<3, 1>(0, 3);
-    debug.raw_rot = transform.block<3, 3>(0, 0);
-    debug.vrhandler_pos_m = transformed.block<3, 1>(0, 3);
-    debug.vrhandler_rot = transformed.block<3, 3>(0, 0);
-    debug.raw_delta_mm = (debug.raw_pos_m - anchor_raw_pos_m) * 1000.0;
-    debug.vrhandler_delta_mm = (debug.vrhandler_pos_m - anchor_vrhandler_pos_m) * 1000.0;
-    return debug;
-}
-
-Eigen::Matrix4d make_rokae_delta_from_vr(const ArmDelta &remote_cmd,
-                                         bool use_rotation,
-                                         double position_limit_mm)
-{
-    Eigen::Matrix3d r_align;
-    r_align << 0, 0, 1,
-               0, -1, 0,
-              -1, 0, 0;
-
-    Eigen::Matrix3d t_align;
-    // VRHandler has already mapped UDP raw [x,y,z] -> [z,-x,y].
-    // User calibration wants the final arm-base/IK delta [z,-y,-x],
-    // so this second stage maps [a,b,c] -> [a,-c,b].
-    t_align << 1, 0, 0,
-               0, 0, -1,
-               0, 1, 0;
-
-    Eigen::Vector3d t_vr = remote_cmd.pos_delta;
-    if (position_limit_mm > 0.0) {
-        const double norm = t_vr.norm();
-        if (norm > position_limit_mm) {
-            t_vr *= position_limit_mm / norm;
-        }
-    }
-
-    Eigen::Matrix3d r_vr = Eigen::Matrix3d::Identity();
-    if (use_rotation) {
-        // VRHandler stores rot_delta as current.inverse() * anchor. The hand
-        // calibration is described in the intuitive motion direction
-        // anchor.inverse() * current, so transpose it before the frame change.
-        r_vr = remote_cmd.rot_delta.transpose();
-    }
-
-    Eigen::Matrix4d delta = Eigen::Matrix4d::Identity();
-    delta.block<3, 3>(0, 0) =
-        remap_final_rokae_rotation(r_align * r_vr * r_align.transpose());
-    delta.block<3, 1>(0, 3) = t_align * t_vr;
-    return delta;
-}
-
-std::array<double, 3> delta_translation_mm(const Eigen::Matrix4d &delta)
-{
-    return {delta(0, 3), delta(1, 3), delta(2, 3)};
-}
-
-std::array<double, 9> delta_rotation_array(const Eigen::Matrix4d &delta)
-{
-    return {
-        delta(0, 0), delta(0, 1), delta(0, 2),
-        delta(1, 0), delta(1, 1), delta(1, 2),
-        delta(2, 0), delta(2, 1), delta(2, 2),
-    };
-}
 
 struct ArmNodeIkResult
 {
@@ -814,16 +731,30 @@ RokaeArmDriverNode::RokaeArmDriverNode(const rclcpp::NodeOptions &options):
 
          // 创建发布器和服务
         arm_info_pub_ = this->create_publisher<arm_common::msg::ArmInfo>("arm/get_info", 10);
+        auto profile_qos = rclcpp::QoS(rclcpp::KeepLast(1));
+        profile_qos.reliable().transient_local();
+        control_profile_pub_ =
+            this->create_publisher<control_profile_common::msg::ControlProfile>(
+                "/arm/control_profile", profile_qos);
         arm_info_msg = std::make_shared<arm_common::msg::ArmInfo>();
 
-        auto publish_freq = this->declare_parameter("publish_frequency", 125.0);
+        const auto period_config =
+            wheel_utils::wheel_config::PeriodConfig::LoadDefault();
+        const double publish_period_s =
+            period_config.armStatePublishPeriodSeconds();
         my_callback_group_ = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
 
         timer_ = this->create_wall_timer( //timer = 定时器（自己一直跑）
-            std::chrono::milliseconds(static_cast<int>(1000.0 / publish_freq)),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::duration<double>(publish_period_s)),
             std::bind(&RokaeArmDriverNode::publish_arm_info_callback, this),
             my_callback_group_
         );
+        RCLCPP_INFO(
+            this->get_logger(),
+            "arm state publish_period_s=%.9f; %s",
+            publish_period_s,
+            period_config.summary().c_str());
         
         set_joint_service_ = this->create_service<arm_common::srv::SetJoints>(
             "/arm/set_joint",
@@ -867,18 +798,6 @@ RokaeArmDriverNode::RokaeArmDriverNode(const rclcpp::NodeOptions &options):
             my_callback_group_
         );
 
-        this->declare_parameter<std::string>("switch_servo_impl", "v4");
-        vr_teleop_enabled_ = this->declare_parameter("vr_teleop_enabled", true);
-        vr_teleop_use_rotation_ = this->declare_parameter("vr_teleop_use_rotation", true);
-        vr_teleop_position_limit_mm_ = this->declare_parameter("vr_teleop_position_limit_mm", 120.0);
-        vr_teleop_ik_period_ms_ = this->declare_parameter("vr_teleop_ik_period_ms", 40);
-        vr_teleop_ik_period_ms_ = std::max(8, vr_teleop_ik_period_ms_);
-        vr_teleop_sim_udp_ = this->declare_parameter("vr_teleop_sim_udp", true);
-        vr_teleop_sim_udp_sample_period_ms_ =
-            this->declare_parameter("vr_teleop_sim_udp_sample_period_ms", 80);
-        vr_teleop_sim_udp_sample_period_ms_ =
-            std::max(kVrWriterPeriodMs, vr_teleop_sim_udp_sample_period_ms_);
-
         switch_servo_service_ = this->create_service<arm_common::srv::SwitchServo>(
             "/arm/switch_servo",
             std::bind(&RokaeArmDriverNode::handle_arm_switch_servo, this, std::placeholders::_1, std::placeholders::_2),
@@ -886,7 +805,7 @@ RokaeArmDriverNode::RokaeArmDriverNode(const rclcpp::NodeOptions &options):
             my_callback_group_
         );
 
-        // VLA 专用伺服服务（40ms 周期），与 /arm/switch_servo 独立
+        // 旧 VLA 服务入口：周期由 arm.vla_joint 配置，与 /arm/switch_servo 独立。
         switch_servo_vla_service_ = this->create_service<arm_common::srv::SwitchServo>(
             "/arm/switch_servo_vla",
             std::bind(&RokaeArmDriverNode::handle_arm_switch_servo_vla, this, std::placeholders::_1, std::placeholders::_2),
@@ -894,13 +813,38 @@ RokaeArmDriverNode::RokaeArmDriverNode(const rclcpp::NodeOptions &options):
             my_callback_group_
         );
 
-        // RL 调试专用伺服服务(暂同 v4 8ms),独立于 /arm/switch_servo 和 _vla
+        // 旧 RL 服务入口：继续映射 legacy cartesian，保持现有执行语义。
         switch_servo_rl_service_ = this->create_service<arm_common::srv::SwitchServo>(
             "/arm/switch_servo_rl",
             std::bind(&RokaeArmDriverNode::handle_arm_switch_servo_rl, this, std::placeholders::_1, std::placeholders::_2),
             rmw_qos_profile_services_default,
             my_callback_group_
         );
+
+        const auto create_profile_service =
+            [this](const std::string &service_name, const std::string &profile) {
+                return this->create_service<arm_common::srv::SwitchServo>(
+                    service_name,
+                    [this, profile](
+                        const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
+                        std::shared_ptr<arm_common::srv::SwitchServo::Response> response) {
+                        handle_arm_switch_servo_profile(profile, request, response);
+                    },
+                    rmw_qos_profile_services_default,
+                    my_callback_group_);
+            };
+        switch_servo_vr_joint_service_ = create_profile_service(
+            "/arm/switch_servo_vr_joint", "vr_joint");
+        switch_servo_vr_cart_service_ = create_profile_service(
+            "/arm/switch_servo_vr_cart", "vr_cart");
+        switch_servo_vla_joint_service_ = create_profile_service(
+            "/arm/switch_servo_vla_joint", "vla_joint");
+        switch_servo_vla_cart_service_ = create_profile_service(
+            "/arm/switch_servo_vla_cart", "vla_cart");
+        switch_servo_rl_joint_service_ = create_profile_service(
+            "/arm/switch_servo_rl_joint", "rl_joint");
+        switch_servo_rl_cart_service_ = create_profile_service(
+            "/arm/switch_servo_rl_cart", "rl_cart");
 
         clear_error_service_ = this->create_service<arm_common::srv::ClearError>(  // 新增清除报错服务
             "/arm/clear_error",
@@ -1937,1407 +1881,8 @@ void RokaeArmDriverNode::vr_teleop_loop_v2() {
     RCLCPP_INFO(this->get_logger(), "arm-node VR teleop planner stopped");
 }
 
-#if 0
-void RokaeArmDriverNode::vr_teleop_loop_v3() {
-    if (!vr_teleop_enabled_) {
-        RCLCPP_INFO(this->get_logger(), "arm-node VR teleop planner disabled by parameter");
-        return;
-    }
 
-    RCLCPP_INFO(this->get_logger(), "arm-node VR teleop planner started");
 
-    std::array<double, kArmDof> anchor_joints = home_joint_rad();
-    std::array<double, kArmDof> desired_target = anchor_joints;
-    std::array<double, kArmDof> current_cmd = anchor_joints;
-    std::array<double, kArmDof> last_accepted_target = anchor_joints;
-    std::array<double, kArmDof> joint_s_start = anchor_joints;
-    std::array<double, kArmDof> joint_s_delta{};
-    std::array<double, kArmDof> joint_s_cmd_cache = anchor_joints;
-    std::shared_ptr<rokae::JointMotionGenerator> joint_s;
-    double joint_s_time = 0.0;
-    bool joint_s_inited = false;
-    const std::array<double, kArmDof> home = home_joint_rad();
-    constexpr double kV2HomeEpsilonRad = deg_to_rad_local(1);
-
-   
-    bool left_action_was_active = false;
-    bool left_home_active = false;
-    bool x_was_pressed = false;
-
-    Eigen::Matrix4d last_ik_delta = Eigen::Matrix4d::Identity();
- 
-    rokae::CartesianPosition last_ik_anchor_pose{};
-    rokae::CartesianPosition last_ik_target_pose{};
-    uint64_t debug_tick = 0;
-    std::array<double, 6> last_fk_posture{};
-    bool last_fk_posture_valid = false;
-    std::array<double, 7> last_fk_q_input{};
-    bool last_fk_q_input_valid = false;
-    Eigen::Matrix4d last_fk_tf = Eigen::Matrix4d::Identity();
-    bool last_fk_tf_valid = false;
-    Eigen::Matrix4d last_tf_q_cache = Eigen::Matrix4d::Identity();
-    bool last_tf_q_cache_valid = false;
-    Eigen::Matrix4d last_tf_delta_vr = Eigen::Matrix4d::Identity();
-    bool last_tf_delta_vr_valid = false;
-    Eigen::Vector3d last_remote_cmd_pos_delta = Eigen::Vector3d::Zero();
-    bool last_remote_cmd_pos_delta_valid = false;
-    Eigen::Matrix3d last_remote_cmd_rot_delta = Eigen::Matrix3d::Identity();
-    bool last_remote_cmd_rot_delta_valid = false;
-    Vector7d last_q_now_left = Vector7d::Zero();
-    bool last_q_now_left_valid = false;
-    Eigen::Matrix4d last_tf_new = Eigen::Matrix4d::Identity();
-    bool last_tf_new_valid = false;
-    Vector7d last_sol_left_q_end = Vector7d::Zero();
-    bool last_sol_left_q_end_valid = false;
-    bool last_sol_left_ik_success = false;
-    std::string last_sol_left_err_msg;
-    Vector7d last_ik_q_end = Vector7d::Zero();
-    bool last_ik_q_end_valid = false;
-
-    Eigen::Vector3d left_anchor_raw_pos_m = Eigen::Vector3d::Zero();
-    Eigen::Vector3d left_anchor_vrhandler_pos_m = Eigen::Vector3d::Zero();
-
-    rokae::arm_minc::LeftArmMincAdapter minc_left;
-    std::string minc_init_error;
-    if (!minc_left.initialize(&minc_init_error)) {
-        RCLCPP_ERROR(this->get_logger(),
-                     "arm-node VR teleop v3 MINC init failed: %s",
-                     minc_init_error.c_str());
-        return;
-    }
-    RCLCPP_INFO(this->get_logger(),
-                "arm-node VR teleop v3 using MINC model: %s",
-                minc_left.model_path().c_str());
-
-    auto fmt_posture6 = [](const std::array<double, 6> &posture) {
-        std::ostringstream oss;
-        oss << "[" << posture[0] << ", " << posture[1] << ", " << posture[2]
-            << ", " << rad_to_deg_local(posture[3]) << ", "
-            << rad_to_deg_local(posture[4]) << ", "
-            << rad_to_deg_local(posture[5]) << "]";
-        return oss.str();
-    };
-
-    auto fmt_vec7 = [](const Vector7d &q) {
-        std::ostringstream oss;
-        oss << "[" << q(0) << ", " << q(1) << ", " << q(2) << ", " << q(3)
-            << ", " << q(4) << ", " << q(5) << ", " << q(6) << "]";
-        return oss.str();
-    };
-
-    auto fmt_tf4 = [](const Eigen::Matrix4d &tf) {
-        std::ostringstream oss;
-        oss << "[";
-        for (int r = 0; r < 4; ++r) {
-            if (r > 0) {
-                oss << "; ";
-            }
-            oss << "[" << tf(r, 0) << ", " << tf(r, 1) << ", " << tf(r, 2) << ", " << tf(r, 3) << "]";
-        }
-        oss << "]";
-        return oss.str();
-    };
-
-    auto getFwdKineT_local = [this, &minc_left, &last_fk_posture, &last_fk_posture_valid, &last_fk_q_input, &last_fk_q_input_valid, &last_fk_tf, &last_fk_tf_valid](
-                                 const double q[7],
-                                 bool arm_side,
-                                 long long *fk_copy_us = nullptr,
-                                 long long *fk_calc_us = nullptr,
-                                 long long *fk_posture_convert_us = nullptr,
-                                 long long *fk_lock_wait_us = nullptr,
-                                 long long *fk_model_calc_us = nullptr) {
-        (void)arm_side;
-        Eigen::Matrix4d tf = Eigen::Matrix4d::Identity();
-        if (ar5_arm_driver == nullptr) {
-            return tf;
-        }
-
-        const auto copy_begin = std::chrono::steady_clock::now();
-        for (int i = 0; i < 7; ++i) {
-            last_fk_q_input[i] = q[i];
-        }
-        last_fk_q_input_valid = true;
-
-        std::array<double, kArmDof> q_array{};
-        for (int i = 0; i < 7; ++i) {
-            q_array[i] = q[i];
-        }
-        if (fk_copy_us != nullptr) {
-            *fk_copy_us = duration_us_since(copy_begin);
-        }
-
-        const auto calc_begin = std::chrono::steady_clock::now();
-        std::string fk_error;
-        const bool fk_ok = minc_left.fk_tool(q_array, tf, &fk_error);
-        if (fk_calc_us != nullptr) {
-            *fk_calc_us = duration_us_since(calc_begin);
-        }
-        if (fk_lock_wait_us != nullptr) {
-            *fk_lock_wait_us = 0;
-        }
-        if (fk_model_calc_us != nullptr) {
-            *fk_model_calc_us = duration_us_since(calc_begin);
-        }
-        if (!fk_ok) {
-            last_fk_posture_valid = false;
-            last_fk_tf = Eigen::Matrix4d::Identity();
-            last_fk_tf_valid = false;
-            if (fk_posture_convert_us != nullptr) {
-                *fk_posture_convert_us = 0;
-            }
-            RCLCPP_WARN_THROTTLE(this->get_logger(),
-                                 *this->get_clock(),
-                                 2000,
-                                 "vr_teleop_loop_v3 MINC FK failed: %s",
-                                 fk_error.c_str());
-            return tf;
-        }
-
-        const auto posture_begin = std::chrono::steady_clock::now();
-        std::array<double, 16> tf_array{};
-        for (int i = 0; i < 16; ++i) {
-            tf_array[i] = tf(i / 4, i % 4);
-        }
-        std::array<double, 6> posture_raw{};
-        rokae::Utils::transArrayToPosture(tf_array, posture_raw);
-        std::array<double, 6> posture{ //m，rad
-            posture_raw[0],
-            posture_raw[1],
-            posture_raw[2],
-            posture_raw[3],
-            posture_raw[4],
-            posture_raw[5]
-        };
-        last_fk_posture = posture;
-        last_fk_posture_valid = true;
-        last_fk_tf = tf;
-        last_fk_tf_valid = true;
-        if (fk_posture_convert_us != nullptr) {
-            *fk_posture_convert_us = duration_us_since(posture_begin);
-        }
-        return tf;
-    };
-
-    auto ik7dof_slover_local = [this, &minc_left, &last_ik_q_end, &last_ik_q_end_valid](
-                                   const Eigen::Matrix4d &tf_target,
-                                   const Vector7d &q_seed,
-                                   bool arm_side,
-                                   long long *ik_pose_convert_us = nullptr,
-                                   long long *ik_model_calc_us = nullptr,
-                                   long long *ik_post_process_us = nullptr) {
-        (void)arm_side;
-        ArmNodeLocalIKSolution sol{};
-        sol.q_end = q_seed;
-        sol.ik_success = false;
-
-        if (ar5_arm_driver == nullptr) {
-            sol.err_msg = "arm driver is null";
-            return sol;
-        }
-
-        if (ik_pose_convert_us != nullptr) {
-            *ik_pose_convert_us = 0;
-        }
-        if (ik_model_calc_us != nullptr) {
-            *ik_model_calc_us = 0;
-        }
-        if (ik_post_process_us != nullptr) {
-            *ik_post_process_us = 0;
-        }
-
-        const auto pose_convert_begin = std::chrono::steady_clock::now();
-        if (ik_pose_convert_us != nullptr) {
-            *ik_pose_convert_us = duration_us_since(pose_convert_begin);
-        }
-
-        std::array<double, kArmDof> seed_q{};
-        for (int i = 0; i < kArmDof; ++i) {
-            seed_q[i] = q_seed(i);
-        }
-        std::array<double, kArmDof> ik_q = seed_q;
-        std::string ik_error;
-        const auto model_calc_begin = std::chrono::steady_clock::now();
-        const bool ik_ok = minc_left.ik_tool(tf_target, seed_q, ik_q, &ik_error);
-        if (ik_model_calc_us != nullptr) {
-            *ik_model_calc_us = duration_us_since(model_calc_begin);
-        }
-
-        if (!ik_ok) {
-            last_ik_q_end = sol.q_end;
-            last_ik_q_end_valid = true;
-            sol.err_msg = std::string("minc ik failed: ") + ik_error;
-            return sol;
-        }
-
-        const auto post_process_begin = std::chrono::steady_clock::now();
-        for (int i = 0; i < kArmDof; ++i) {
-            sol.q_end(i) = ik_q[i];
-        }
-
-        vector_unwrapping(sol.q_end, q_seed);
-        clamp_joint_limits(sol.q_end);
-        last_ik_q_end = sol.q_end;
-        last_ik_q_end_valid = true;
-
-        const double move_distance = joint_movement_distance(sol.q_end, q_seed);
-        if (move_distance >= M_PI) {
-            sol.q_end = q_seed;
-            last_ik_q_end = sol.q_end;
-            last_ik_q_end_valid = true;
-            sol.err_msg = "vfa7 ik move distance too large, keep seed";
-            if (ik_post_process_us != nullptr) {
-                *ik_post_process_us = duration_us_since(post_process_begin);
-            }
-            return sol;
-        }
-
-        sol.q_all.clear();
-        sol.q_all.push_back(sol.q_end);
-        sol.ik_success = true;
-        sol.err_msg = "minc ik success";
-        if (ik_post_process_us != nullptr) {
-            *ik_post_process_us = duration_us_since(post_process_begin);
-        }
-        return sol;
-    };
-
-    
-    auto start_ik_request = [&]( ArmDelta &remote_cmd,
-                                 double q_now[7],
-                                 double q_end[7],
-                                 double q_cache[7],
-                                bool arm_side,
-                                long long *fk_us = nullptr,
-                                long long *fk_copy_us = nullptr,
-                                long long *fk_calc_us = nullptr,
-                                long long *fk_posture_convert_us = nullptr,
-                                long long *fk_lock_wait_us = nullptr,
-                                long long *fk_model_calc_us = nullptr,
-                                long long *delta_us = nullptr,
-                                long long *ik_us = nullptr,
-                                long long *ik_pose_convert_us = nullptr,
-                                long long *ik_model_calc_us = nullptr,
-                                long long *ik_post_process_us = nullptr) {
-        last_remote_cmd_pos_delta = remote_cmd.pos_delta;
-        last_remote_cmd_pos_delta_valid = true;
-        last_remote_cmd_rot_delta = remote_cmd.rot_delta;
-        last_remote_cmd_rot_delta_valid = true;
-
-        const auto fk_begin = std::chrono::steady_clock::now();
-        Eigen::Matrix4d tf_q_cache = getFwdKineT_local(q_cache,
-                                               arm_side,
-                                               fk_copy_us,
-                                               fk_calc_us,
-                                               fk_posture_convert_us,
-                                               fk_lock_wait_us,
-                                               fk_model_calc_us);
-        if (fk_us != nullptr) {
-            *fk_us = duration_us_since(fk_begin);
-        }
-        last_tf_q_cache = tf_q_cache;
-        last_tf_q_cache_valid = true;
-        
-        const auto delta_begin = std::chrono::steady_clock::now();
-        Eigen::Matrix4d tf_delta_vr = getDeltaVR(remote_cmd, arm_side);
-        last_tf_delta_vr = tf_delta_vr;
-        last_tf_delta_vr_valid = true;
-
-        //const auto delta_pos = delta_translation_mm(delta);
-        //const auto delta_rot = delta_rotation_array(delta);
-        // 3. 提取分量
-        Eigen::Matrix3d R_cache = tf_q_cache.block<3,3>(0,0);
-        Eigen::Vector3d t_cache = tf_q_cache.block<3,1>(0,3);
-        // 从 T_delta_VR 提取增量旋转 R_delta_VR 和增量平移 t_delta_VR
-        Eigen::Matrix3d R_delta_vr = tf_delta_vr.block<3, 3>(0, 0);
-        Eigen::Vector3d t_delta_vr = tf_delta_vr.block<3, 1>(0, 3);
-
-         // 4. 计算新的目标姿态 (T_new)
-
-        // 新的旋转 (保持末端坐标系增量)：
-        Eigen::Matrix3d R_new = R_cache * R_delta_vr;
-        // 新的平移 (改为世界坐标系增量)：
-        // t_new = t_cache + t_delta_vr
-        Eigen::Vector3d t_new = t_cache + t_delta_vr;
-
-        // 构建tf_new
-        Eigen::Matrix4d tf_new = Eigen::Matrix4d::Identity();
-        tf_new.block<3, 3>(0, 0) = R_new;
-        tf_new.block<3, 1>(0, 3) = t_new;
-        if (delta_us != nullptr) {
-            *delta_us = duration_us_since(delta_begin);
-        }
-        last_tf_new = tf_new;
-        last_tf_new_valid = true;
-
-        const auto ik_begin = std::chrono::steady_clock::now();
-        if(arm_side){
-            // bool analytical_IK_success = getInvKineQ_k1(tf_new, q_now, q_end, arm_side);
-            //Vector7d q_now_right = double_to_vector(q_now);
-            Vector7d q_now_right;
-            for (int i = 0; i < 7; ++i) {
-                q_now_right(i) = q_now[i];
-            }
-            ArmNodeLocalIKSolution sol_right = ik7dof_slover_local(
-                tf_new, q_now_right, arm_side, ik_pose_convert_us, ik_model_calc_us, ik_post_process_us);
-            //vector_to_double(sol_right.q_end, q_end);
-            for (int i = 0; i < 7; ++i) {
-                q_end[i] = sol_right.q_end(i);
-            }
-        }
-        else{
-            //Vector7d q_now_left = double_to_vector(q_now);
-            Vector7d q_now_left;
-            for (int i = 0; i < 7; ++i) {
-                q_now_left(i) = q_now[i];
-            }
-            last_q_now_left = q_now_left;
-            last_q_now_left_valid = true;
-            ArmNodeLocalIKSolution sol_left = ik7dof_slover_local(
-                tf_new, q_now_left, arm_side, ik_pose_convert_us, ik_model_calc_us, ik_post_process_us);
-            last_sol_left_q_end = sol_left.q_end;
-            last_sol_left_q_end_valid = true;
-            last_sol_left_ik_success = sol_left.ik_success;
-            last_sol_left_err_msg = sol_left.err_msg;
-            for (int i = 0; i < 7; ++i) {
-                q_end[i] = sol_left.q_end(i);
-            }
-        }
-        if (ik_us != nullptr) {
-            *ik_us = duration_us_since(ik_begin);
-        }
-
-    };
-
-    while (rclcpp::ok() && !vr_teleop_stop_.load()) {
-        const auto cycle_begin = std::chrono::steady_clock::now();
-        ++debug_tick;
-        long long stage_remote_us = 0;
-        long long stage_start_ik_total_us = 0;
-        long long stage_start_ik_fk_us = 0;
-        long long stage_fk_copy_us = 0;
-        long long stage_fk_calcFkLeft_us = 0;
-        long long stage_fk_posture_convert_us = 0;
-        long long stage_fk_lock_wait_us = 0;
-        long long stage_fk_model_calc_us = 0;
-        long long stage_start_ik_delta_us = 0;
-        long long stage_start_ik_ik_us = 0;
-        long long stage_ik_pose_convert_us = 0;
-        long long stage_ik_model_calc_us = 0;
-        long long stage_ik_post_process_us = 0;
-        long long stage_filter_us = 0;
-
-        if (!arm_driver_initialized_.load() || ar5_arm_driver == nullptr) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            continue;
-        }
-
-       if (!ar5_arm_driver->isServoReadyLeft()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            continue;
-        }
-        dc.shmArmOut.get(&dc.armOut);
-        //memcpy(arm_joints_left_exp, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-        //memcpy(&dc.armIn.left_arm_joints, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-        if (first_) {
-            current_cmd = read_left_joints_actual(dc, ar5_arm_driver); //读取armOut的实际关节角度
-            if (max_abs_joint_diff(current_cmd, std::array<double, kArmDof>{}) < 0.01) {
-                current_cmd = read_left_joints_from_arm_in(dc); //如果armOut的实际关节角度全是0（可能是读错了），就改为读取armIn的关节角度
-            }
-      
-            // desired_target = current_cmd;
-            // configure_vr_filters(vr_filters_left_, current_cmd);//根据当前关节角度配置滤波器
-            // write_left_joint_command(dc, current_cmd);//把当前关节角度写回armIn的目标关节角度
-            //filters_ready = true;
-            desired_target = current_cmd;
-            last_accepted_target = current_cmd;
-            //configure_vr_filters(vr_filters_left_, current_cmd);//根据当前关节角度配置滤波器
-            configure_vr_filters_stage1(vr_stage1_filters_left_, current_cmd);
-            // joint_s_start = current_cmd;
-            // joint_s_cmd_cache = current_cmd;
-            // joint_s_delta.fill(0.0);
-            // joint_s.reset();
-            // joint_s_time = 0.0;
-            // joint_s_inited = false;
-            // configure_vr_filters_stage2(vr_stage2_filters_left_, current_cmd);
-            write_left_joint_command(dc, current_cmd);//把当前关节角度写回armIn的目标关节角度
-            memcpy(arm_joints_left_exp, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-            memcpy(joints_left_exp, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-            memcpy(joints_cache_left, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-            first_ = false;
-        }
-        
-        bool remote_online = false;
-        std::vector<float> remote_data;
-        {
-            ///std::lock_guard<std::mutex> lock(latest_bridge_mtx_);
-            remote_online = latest_remote_online_;
-            remote_data = latest_remote_data_;
-        }
-
-        if(remote_online){
-            const auto remote_begin = std::chrono::steady_clock::now();
-            vr_handler_.processRawData(remote_data, left_remote_cmd_, right_remote_cmd_);
-            stage_remote_us = duration_us_since(remote_begin);
-            bool left_arm_at_home = true;
-           // bool right_arm_at_home = true;
-            // for (int i = 0; i < kArmDof; ++i){
-            //     if (std::abs(dc.armOut.left_arm_joints[i] - home[i]) > kHomeReachTolRad) {
-            //         left_arm_at_home = false;
-            //     }
-            //     // if (std::abs(dc.armOut.left_arm_joints[i] - home[i]) > kHomeReachTolRad) {
-            //     //     right_arm_at_home = false;
-            //     // }
-            // }
-            for (int i = 0; i < kArmDof; ++i){
-                const double diffL = std::abs(init_joint[0][i] - dc.armOut.left_arm_joints[i]);
-                if (diffL >= kV2HomeEpsilonRad) {
-                    left_arm_at_home = false;
-                }
-            }
-
-            if (left_remote_cmd_.init_flag == true){
-                left_back_home = true;
-            }
-
-            if(left_back_home == true){
-                std::cout <<"左臂正在返回home" <<std::endl;
-                if (left_arm_at_home) {
-                    left_back_home = false;
-                    const auto home_actual = read_left_joints_actual(dc, ar5_arm_driver);
-                    {
-                        std::array<double, kArmDof> home_nominal{};
-                        for (int i = 0; i < kArmDof; ++i) {
-                            home_nominal[i] = init_joint[0][i];
-                        }
-                        Eigen::Matrix4d tf_home_actual = Eigen::Matrix4d::Identity();
-                        Eigen::Matrix4d tf_home_nominal = Eigen::Matrix4d::Identity();
-                        std::string home_fk_actual_error;
-                        std::string home_fk_nominal_error;
-                        const bool home_fk_actual_ok =
-                            minc_left.fk_tool(home_actual, tf_home_actual, &home_fk_actual_error);
-                        const bool home_fk_nominal_ok =
-                            minc_left.fk_tool(home_nominal, tf_home_nominal, &home_fk_nominal_error);
-                        if (home_fk_actual_ok && home_fk_nominal_ok) {
-                            left_home_rotation_correction_ =
-                                tf_home_actual.block<3, 3>(0, 0) *
-                                tf_home_nominal.block<3, 3>(0, 0).transpose();
-                        } else {
-                            left_home_rotation_correction_ = Eigen::Matrix3d::Identity();
-                            RCLCPP_WARN(this->get_logger(),
-                                        "vr_teleop_loop_v3 home correction FK failed: actual=%s nominal=%s",
-                                        home_fk_actual_error.c_str(),
-                                        home_fk_nominal_error.c_str());
-                        }
-                    }
-                    // for (int i = 0; i < 7; ++i) {
-                    //     vr_filters_left_[i].set_cur_delta((i < 4) ? deg2rad(15) : deg2rad(40));
-                    // }
-
-                    // vr_filters_left_[0].set_max_delta(deg2rad(0.7));
-                    // vr_filters_left_[1].set_max_delta(deg2rad(0.7));
-                    // vr_filters_left_[2].set_max_delta(deg2rad(0.7));
-                    // vr_filters_left_[3].set_max_delta(deg2rad(0.7));
-                    // vr_filters_left_[4].set_max_delta(deg2rad(0.9));
-                    // vr_filters_left_[5].set_max_delta(deg2rad(0.9));
-                    // vr_filters_left_[6].set_max_delta(deg2rad(0.9));
-                    configure_vr_filters_stage1(vr_stage1_filters_left_, home_actual);
-                    // joint_s_start = home_actual;
-                    // joint_s_cmd_cache = home_actual;
-                    // joint_s_delta.fill(0.0);
-                    // joint_s.reset();
-                    // joint_s_time = 0.0;
-                    // joint_s_inited = false;
-                    // configure_vr_filters_stage2(vr_stage2_filters_left_, home_actual);
-
-                    std::cout <<"左臂成功返回到home位置" <<std::endl;
-                    memcpy(joints_cache_left, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-                    memcpy(joints_left_exp, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-                    memcpy(&arm_joints_left_exp, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-                    //last_accepted_target = read_left_joints_actual(dc, ar5_arm_driver);
-
-                }
-                else{
-                    memcpy(&arm_joints_left_exp, init_joint[0], sizeof(init_joint[0]));
-                }
-            }
-            else{
-                std::cout <<"跟踪VR" <<std::endl;
-                if (left_remote_cmd_.action_flag == 1){
-                    // if (!left_action_was_active) {
-                    //     memcpy(joints_cache_left, dc.armOut.left_arm_joints, sizeof(joints_cache_left));
-                    // }
-                    vr_delta_pose_left = left_remote_cmd_;
-                    //double ik_target_candidate[7];
-                    //memcpy(ik_target_candidate, arm_joints_left_exp, sizeof(ik_target_candidate));
-                    const auto start_ik_begin = std::chrono::steady_clock::now();
-                    start_ik_request(vr_delta_pose_left,
-                                     dc.armOut.left_arm_joints,
-                                     joints_left_exp,
-                                     joints_cache_left,
-                                     0,
-                                     &stage_start_ik_fk_us,
-                                     &stage_fk_copy_us,
-                                     &stage_fk_calcFkLeft_us,
-                                     &stage_fk_posture_convert_us,
-                                     &stage_fk_lock_wait_us,
-                                     &stage_fk_model_calc_us,
-                                     &stage_start_ik_delta_us,
-                                     &stage_start_ik_ik_us,
-                                     &stage_ik_pose_convert_us,
-                                     &stage_ik_model_calc_us,
-                                     &stage_ik_post_process_us);//1走左臂 VFA7 IK/FK
-                    stage_start_ik_total_us = duration_us_since(start_ik_begin);
-                    memcpy(&arm_joints_left_exp, joints_left_exp, sizeof(joints_left_exp));
-                    // std::array<double, kArmDof> candidate_target{};
-                    // for (int i = 0; i < kArmDof; ++i) {
-                    //     candidate_target[i] = ik_target_candidate[i];
-                    // }
-
-                    // 按住LB时持续跟随，但只有IK目标跳变足够大才换目标。
-                    // if (!left_action_was_active ||
-                    //     max_abs_joint_diff(candidate_target, last_accepted_target) > kV2TargetAcceptTolRad) {
-                    //     memcpy(joints_left_exp, ik_target_candidate, sizeof(ik_target_candidate));
-                    //     memcpy(arm_joints_left_exp, ik_target_candidate, sizeof(ik_target_candidate));
-                    //     last_accepted_target = candidate_target;
-                    // }
-                }
-                else{
-                    if (!isJointDiff(joints_left_exp, dc.armOut.left_arm_joints) ){ //如果当前的期望关节角度和armOut的实际关节角度差异较大（说明armOut的实际关节角度可能已经更新了），就更新期望关节角度并进行一次IK计算，以跟上armOut的实际状态；否则就不更新期望关节角度，保持原来的IK目标，继续跟踪VR输入。
-                        const auto start_ik_begin = std::chrono::steady_clock::now();
-                        start_ik_request(vr_delta_pose_left,
-                                         dc.armOut.left_arm_joints,
-                                         joints_left_exp,
-                                         joints_cache_left,
-                                         0,
-                                         &stage_start_ik_fk_us,
-                                         &stage_fk_copy_us,
-                                         &stage_fk_calcFkLeft_us,
-                                         &stage_fk_posture_convert_us,
-                                         &stage_fk_lock_wait_us,
-                                         &stage_fk_model_calc_us,
-                                         &stage_start_ik_delta_us,
-                                         &stage_start_ik_ik_us,
-                                         &stage_ik_pose_convert_us,
-                                         &stage_ik_model_calc_us,
-                                         &stage_ik_post_process_us);//1走左臂 VFA7 IK/FK
-                        stage_start_ik_total_us = duration_us_since(start_ik_begin);
-                        memcpy(&arm_joints_left_exp, joints_left_exp, sizeof(joints_left_exp));
-                    }else{
-                        memcpy(joints_cache_left, dc.armOut.left_arm_joints, sizeof(joints_cache_left)); // 更新q_cache
-                    }
-
-                    // memcpy(joints_cache_left, dc.armOut.left_arm_joints, sizeof(joints_cache_left));
-                    // memcpy(joints_left_exp, dc.armOut.left_arm_joints, sizeof(joints_left_exp));
-                    // memcpy(arm_joints_left_exp, dc.armOut.left_arm_joints, sizeof(arm_joints_left_exp));
-                    // last_accepted_target = read_left_joints_actual(dc, ar5_arm_driver);
-                }
-                //left_action_was_active = (left_remote_cmd_.action_flag == 1);
-            }  
-        } 
-        // else {
-        //     left_action_was_active = false;
-        // }
-
-        // ArmDelta left_cmd{};
-        // ArmDelta right_cmd{};
-        // const bool have_vr = remote_online && remote_data.size() == 48u * 7u;
-        // if (have_vr) {
-            
-        // }
-        //dc.shmArmOut.get(&dc.armOut);    
-        
-        current_cmd = read_left_joints_from_arm_in(dc); //命令值
-        //const auto actual_feedback_raw = read_left_joints_actual(dc, ar5_arm_driver); //真实值
-        //std::array<double, kArmDof> current_feedback = actual_feedback_raw;
-        if (!joints_are_finite(current_cmd) ||
-            max_abs_joint_diff(current_cmd, std::array<double, kArmDof>{}) < 1e-9) {
-            current_cmd = read_left_joints_actual(dc, ar5_arm_driver);
-        }
-        // if (!joints_are_finite(current_feedback) ||
-        //     max_abs_joint_diff(current_feedback, std::array<double, kArmDof>{}) < 1e-9) {
-        //     current_feedback = current_cmd;
-        // }
-        if (left_back_home) {
-            current_cmd = read_left_joints_actual(dc, ar5_arm_driver);
-        }
-        for (int i = 0; i < kArmDof; ++i) {
-            desired_target[i] = arm_joints_left_exp[i];
-        }
-        // if (left_back_home) {
-        //     last_accepted_target = desired_target;
-        // }
-        {
-            const auto filter_begin = std::chrono::steady_clock::now();
-            current_cmd = filter_next_command_stage12(vr_stage1_filters_left_,
-                                                      current_cmd,
-                                                      desired_target);
-            stage_filter_us = duration_us_since(filter_begin);
-        }
-        // current_cmd = apply_joint_s_line(desired_target,
-        //                                  current_feedback,
-        //                                  joint_s_start,
-        //                                  joint_s,
-        //                                  joint_s_time,
-        //                                  joint_s_inited,
-        //                                  joint_s_delta,
-        //                                  joint_s_cmd_cache);
-
-        {
-            const auto elapsed_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - cycle_begin).count();
-            const char *elapsed_status = elapsed_status_string(elapsed_ms);
-            std::ostringstream debug_line;
-            debug_line << "##############################\n"
-                       << "[" << now_string_ms() << "] V2_DEBUG"
-                       << " tick=" << debug_tick << "\n"
-                       << "remote_cmd_pos_delta="
-                       << (last_remote_cmd_pos_delta_valid ? fmt_vec3(last_remote_cmd_pos_delta, 6) : std::string("[]")) << "\n"
-                       << "remote_cmd_rot_delta_rotvec_deg="
-                       << (last_remote_cmd_rot_delta_valid ? fmt_rotvec_deg(last_remote_cmd_rot_delta, 3) : std::string("[]")) << "\n"
-                       << "*********************************\n"
-                       << "joints_cache_left=" << ([&]() {
-                            std::array<double, kArmDof> q{};
-                            for (int i = 0; i < kArmDof; ++i) q[i] = joints_cache_left[i];
-                            return fmt_joint_deg(q);
-                        })() << "\n"
-                       << "tf_q_cache=\n"
-                       << (last_tf_q_cache_valid ? fmt_tf4(last_tf_q_cache) : std::string("[]")) << "\n"
-                       << "tf_q_cache_posture_xyzrpy="
-                       << (last_fk_posture_valid ? fmt_posture6(last_fk_posture) : std::string("[]")) << "\n"
-                       << "tf_q_cache_rotvec_deg="
-                       << (last_tf_q_cache_valid ? fmt_rotvec_deg(last_tf_q_cache.block<3, 3>(0, 0), 3) : std::string("[]")) << "\n"
-                       << "*********************************\n"
-                       << "tf_delta_vr=\n"
-                       << (last_tf_delta_vr_valid ? fmt_tf4(last_tf_delta_vr) : std::string("[]")) << "\n"
-                       << "tf_delta_vr_rotvec_deg="
-                       << (last_tf_delta_vr_valid ? fmt_rotvec_deg(last_tf_delta_vr.block<3, 3>(0, 0), 3) : std::string("[]")) << "\n"
-                       << "*********************************\n"
-                       << "q_now_left=" << (last_q_now_left_valid ? ([&]() {
-                            std::array<double, kArmDof> q{};
-                            for (int i = 0; i < kArmDof; ++i) q[i] = last_q_now_left(i);
-                            return fmt_joint_deg(q);
-                       })() : std::string("[]")) << "\n"
-                       << "*********************************\n"
-                       << "tf_new=\n"
-                       << (last_tf_new_valid ? fmt_tf4(last_tf_new) : std::string("[]")) << "\n"
-                       << "xyz q1 q2 q3 q4 = " << (last_tf_new_valid ? ([&]() {
-                            const Eigen::Matrix3d r = last_tf_new.block<3, 3>(0, 0);
-                            const Eigen::Quaterniond q(r);
-                            std::ostringstream oss;
-                            oss << last_tf_new(0, 3) << " " << last_tf_new(1, 3) << " " << last_tf_new(2, 3)
-                                << " " << q.w() << " " << q.x() << " " << q.y() << " " << q.z()
-                                << "  # q1=w, q2=x, q3=y, q4=z";
-                            return oss.str();
-                       })() : std::string("[]")) << "\n"
-                       << "*********************************\n"
-                       << "sol_left_q_end=" << (last_sol_left_q_end_valid ? ([&]() {
-                            bool same_to_q_now_left = last_q_now_left_valid;
-                            std::array<double, kArmDof> q{};
-                            for (int i = 0; i < kArmDof; ++i) {
-                                q[i] = last_sol_left_q_end(i);
-                                if (same_to_q_now_left &&
-                                    std::abs(last_sol_left_q_end(i) - last_q_now_left(i)) >= 0.001) {
-                                    same_to_q_now_left = false;
-                                }
-                            }
-                            return same_to_q_now_left ? std::string("SAME_to_q_now_left")
-                                                      : fmt_joint_deg(q);
-                        })() : std::string("[]")) << "\n"
-                       << "sol_fail_reason=" << (last_sol_left_q_end_valid ? ([&]() {
-                            bool same_to_q_now_left = last_q_now_left_valid;
-                            if (same_to_q_now_left) {
-                                for (int i = 0; i < kArmDof; ++i) {
-                                    if (std::abs(last_sol_left_q_end(i) - last_q_now_left(i)) >= 0.001) {
-                                        same_to_q_now_left = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            return classify_sol_fail_reason(last_sol_left_err_msg,
-                                                            last_sol_left_ik_success,
-                                                            same_to_q_now_left);
-                        })() : std::string("[]")) << "\n"
-                       << "*********************************\n"
-                       << "desired_target=" << fmt_joint_deg(desired_target) << "\n"
-                       //<< "accepted_target=" << fmt_joint_deg(last_accepted_target) << "\n"
-                       << "current_cmd=" << fmt_joint_deg(current_cmd) << "\n"
-                       << "dc.armOut.left_arm_joints=" << ([&]() {
-                            std::array<double, kArmDof> q{};
-                            for (int i = 0; i < kArmDof; ++i) q[i] = dc.armOut.left_arm_joints[i];
-                            return fmt_joint_deg(q);
-                        })() << "\n"
-                       << "arm_out_left=" << fmt_joint_deg(read_left_joints_from_arm_out(dc)) << "\n"
-                       //<< "stage_remote_us=" << stage_remote_us << "\n"
-                       //<< "stage_start_ik_total_us=" << stage_start_ik_total_us << "\n"
-                       //<< "stage_start_ik_fk_us=" << stage_start_ik_fk_us << "\n"
-                       //<< "fk_copy_us=" << stage_fk_copy_us << "\n"
-                       //<< "fk_vfa7_tool_us=" << stage_fk_calcFkLeft_us << "\n"
-                       //<< "fk_lock_wait_us=" << stage_fk_lock_wait_us << "\n"
-                       //<< "fk_model_calc_us=" << stage_fk_model_calc_us << "\n"
-                       //<< "fk_posture_convert_us=" << stage_fk_posture_convert_us << "\n"
-                       //<< "stage_start_ik_delta_us=" << stage_start_ik_delta_us << "\n"
-                       //<< "stage_start_ik_ik_us=" << stage_start_ik_ik_us << "\n"
-                       //<< "ik_pose_convert_us=" << stage_ik_pose_convert_us << "\n"
-                       //<< "ik_model_calc_us=" << stage_ik_model_calc_us << "\n"
-                       //<< "ik_post_process_us=" << stage_ik_post_process_us << "\n"
-                       //<< "stage_filter_us=" << stage_filter_us << "\n"
-                       //<< "elapsed_ms=" << elapsed_ms << "\n"
-                       << "elapsed_status=" << elapsed_status
-                       << " (OK:<" << kElapsedTightMs
-                       << "ms, TIGHT:" << kElapsedTightMs << "~" << kVrWriterPeriodMs
-                       << "ms, OVERRUN:>" << kVrWriterPeriodMs
-                       << "ms, SEVERE:>" << kElapsedSevereMs << "ms)\n"
-                       << "##############################";
-            std::cout << debug_line.str() << std::endl;
-            if (vr_teleop_log_.is_open()) {
-                vr_teleop_log_ << debug_line.str() << "\n";
-            }
-            if (elapsed_ms > kVrWriterPeriodMs) {
-                std::cout << "!!! V2_DEBUG_PERIOD_WARN tick=" << debug_tick
-                          << " elapsed_ms=" << elapsed_ms
-                          << " status=" << elapsed_status
-                          << " period_ms=" << kVrWriterPeriodMs
-                          << " remote_us=" << stage_remote_us
-                          << " start_ik_total_us=" << stage_start_ik_total_us
-                          << " fk_us=" << stage_start_ik_fk_us
-                          << " fk_copy_us=" << stage_fk_copy_us
-                          << " fk_vfa7_tool_us=" << stage_fk_calcFkLeft_us
-                          << " fk_lock_wait_us=" << stage_fk_lock_wait_us
-                          << " fk_model_calc_us=" << stage_fk_model_calc_us
-                          << " fk_posture_convert_us=" << stage_fk_posture_convert_us
-                          << " delta_us=" << stage_start_ik_delta_us
-                          << " ik_us=" << stage_start_ik_ik_us
-                          << " ik_pose_convert_us=" << stage_ik_pose_convert_us
-                          << " ik_model_calc_us=" << stage_ik_model_calc_us
-                          << " ik_post_process_us=" << stage_ik_post_process_us
-                          << " filter_us=" << stage_filter_us
-                          << std::endl;
-            }
-        }
-
-        // if (!left_back_home && !left_remote_cmd_.action_flag) {
-        //     memcpy(joints_cache_left, dc.armOut.left_arm_joints, sizeof(dc.armOut.left_arm_joints));
-        // }
-        // current_cmd = filter_next_command(vr_filters_left_, dc.armOut.left_arm_joints, arm_joints_left_exp);
-
-        {
-            for (int i = 0; i < 7; ++i)
-            {
-                //dc.armIn.left_arm_joints[i] = fit[i].update(arm_joints_left_exp[i],dc.armOut.left_arm_joints[i]);
-                dc.armIn.left_arm_joints[i] = current_cmd[i];
-                //dc.armIn.left_arm_joints[i] = init_joint[0][i];
-                //dc.armIn.right_arm_joints[i] = lowpass_filter_right[i].update(outRef.rob.arm_joints_right_exp[i], dc.armOut.right_arm_joints[i]);
-            }
-            dc.shmArmIn.set(&dc.armIn);
-        }
-
-        const auto elapsed = std::chrono::steady_clock::now() - cycle_begin;
-        const auto period = std::chrono::milliseconds(kVrWriterPeriodMs);
-        if (elapsed < period) {
-            std::this_thread::sleep_for(period - elapsed);
-        }
-    }
-
-    RCLCPP_INFO(this->get_logger(), "arm-node VR teleop planner stopped");
-}
-#endif
-
-void RokaeArmDriverNode::vr_teleop_loop_v3() {
-    RCLCPP_WARN(this->get_logger(),
-                "vr_teleop_loop_v3 MINC backend disabled in main node due startup conflict; fallback to v2");
-    vr_teleop_loop_v2();
-}
-
-
-
-void RokaeArmDriverNode::vr_teleop_loop() {
-    if (!vr_teleop_enabled_) {
-        RCLCPP_INFO(this->get_logger(), "arm-node VR teleop planner disabled by parameter");
-        return;
-    }
-
-    RCLCPP_INFO(this->get_logger(), "arm-node VR teleop planner started");
-
-    std::array<double, kArmDof> anchor_joints = home_joint_rad();
-    std::array<double, kArmDof> last_success_target = anchor_joints;
-    std::array<double, kArmDof> desired_target = anchor_joints;
-    std::array<double, kArmDof> current_cmd = anchor_joints;
-    const std::array<double, kArmDof> home = home_joint_rad();
-    bool filters_ready = false;
-    bool left_action_was_active = false;
-    bool left_home_active = false;
-    bool x_was_pressed = false;
-    bool ik_inflight = false;
-    bool last_ik_success = false;
-    int last_ik_solver_code = 0;
-    std::string last_ik_message;
-    std::array<double, kArmDof> last_ik_seed = anchor_joints;
-    std::array<double, kArmDof> last_ik_anchor = anchor_joints;
-    std::array<double, kArmDof> last_ik_solution = anchor_joints;
-    Eigen::Matrix4d last_ik_delta = Eigen::Matrix4d::Identity();
-    bool last_ik_anchor_pose_valid = false;
-    bool last_ik_target_pose_valid = false;
-    rokae::CartesianPosition last_ik_anchor_pose{};
-    rokae::CartesianPosition last_ik_target_pose{};
-    Eigen::Vector3d left_anchor_raw_pos_m = Eigen::Vector3d::Zero();
-    Eigen::Vector3d left_anchor_vrhandler_pos_m = Eigen::Vector3d::Zero();
-    uint64_t ik_generation = 0;
-    uint64_t accepted_ik_generation = 0;
-    uint64_t tick = 0;
-    size_t sim_udp_index = 0;
-    auto last_sim_udp_step_time = std::chrono::steady_clock::time_point::min();
-    std::future<ArmNodeIkResult> ik_future;
-    auto last_ik_request_time = std::chrono::steady_clock::time_point::min();
-
-    auto start_ik_request = [&](const ArmDelta &left_cmd,
-                                const std::array<double, kArmDof> &seed,
-                                const std::array<double, kArmDof> &anchor,
-                                const uint64_t generation) {
-        const Eigen::Matrix4d delta =
-            make_rokae_delta_from_vr(left_cmd, vr_teleop_use_rotation_,
-                                     vr_teleop_position_limit_mm_);
-        const auto delta_pos = delta_translation_mm(delta);
-        const auto delta_rot = delta_rotation_array(delta);
-
-        ik_future = std::async(
-            std::launch::async,
-            [this, seed, anchor, delta_pos, delta_rot, delta, generation]() {
-                ArmNodeIkResult result;
-                result.generation = generation;
-                result.delta = delta;
-                result.solution = seed;
-                result.seed = seed;
-                result.anchor_joints = anchor;
-
-                if (!arm_driver_initialized_.load() || ar5_arm_driver == nullptr) {
-                    result.success = false;
-                    result.solver_code = -1;
-                    result.message = "arm driver not initialized";
-                    return result;
-                }
-
-                const bool zero_translation =
-                    std::abs(delta_pos[0]) < 1e-6 &&
-                    std::abs(delta_pos[1]) < 1e-6 &&
-                    std::abs(delta_pos[2]) < 1e-6;
-                const bool identity_rotation =
-                    (delta.block<3, 3>(0, 0) - Eigen::Matrix3d::Identity()).norm() < 1e-9;
-                if (zero_translation && identity_rotation) {
-                    result.success = true;
-                    result.solver_code = 0;
-                    result.solution = anchor;
-                    result.message = "zero delta, hold anchor";
-                    return result;
-                }
-
-                result.success = ar5_arm_driver->solveDeltaIkLeft(
-                    seed,
-                    anchor,
-                    delta_pos,
-                    delta_rot,
-                    result.solution,
-                    result.solver_code,
-                    result.message,
-                    &result.anchor_pose,
-                    &result.target_pose);
-                result.anchor_pose_valid = result.success || result.solver_code == 0 ||
-                    result.message.find("official calcIk failed") != std::string::npos;
-                result.target_pose_valid = result.anchor_pose_valid &&
-                    result.message.find("official calcFk failed") == std::string::npos;
-                return result;
-            });
-        ik_inflight = true;
-        last_ik_request_time = std::chrono::steady_clock::now();
-    };
-
-    while (rclcpp::ok() && !vr_teleop_stop_.load()) {
-        const auto cycle_begin = std::chrono::steady_clock::now();
-
-        if (!arm_driver_initialized_.load() || ar5_arm_driver == nullptr) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            continue;
-        }
-
-        if (!filters_ready) {
-            current_cmd = read_left_joints_actual(dc, ar5_arm_driver);
-            if (!joints_are_finite(current_cmd) ||
-                max_abs_joint_diff(current_cmd, std::array<double, kArmDof>{}) < 1e-9) {
-                current_cmd = read_left_joints_from_arm_in(dc);
-            }
-            if (!joints_are_finite(current_cmd)) {
-                current_cmd = home;
-            }
-            anchor_joints = current_cmd;
-            last_success_target = current_cmd;
-            desired_target = current_cmd;
-            configure_vr_filters(vr_filters_left_, current_cmd);
-            write_left_joint_command(dc, current_cmd);
-            filters_ready = true;
-        }
-
-        bool remote_online = false;
-        std::vector<float> remote_data;
-        const char *sim_udp_name = "";
-        {   
-            remote_online = latest_remote_online_;
-            remote_data = latest_remote_data_;
-        }
-
-        if (vr_teleop_sim_udp_ && remote_online && remote_data.size() == 48u * 7u) {
-            const bool real_lb_pressed = rokae_vr_sim::left_lb_pressed(remote_data);
-            const auto now = std::chrono::steady_clock::now();
-            if (!real_lb_pressed) {
-                sim_udp_index = 0;
-                last_sim_udp_step_time = std::chrono::steady_clock::time_point::min();
-                sim_udp_name = "sim_udp_wait_real_lb";
-            } else if (last_sim_udp_step_time == std::chrono::steady_clock::time_point::min()) {
-                last_sim_udp_step_time = now;
-            } else if (now - last_sim_udp_step_time >=
-                    std::chrono::milliseconds(vr_teleop_sim_udp_sample_period_ms_)) {
-                if (sim_udp_index + 1u < rokae_vr_sim::kSimUdpSamples.size()) {
-                    ++sim_udp_index;
-                }
-                last_sim_udp_step_time = now;
-            }
-
-            if (real_lb_pressed) {
-                const auto &sample = rokae_vr_sim::kSimUdpSamples[sim_udp_index];
-                remote_data = rokae_vr_sim::apply_sample_to_bridge_raw_data(remote_data, sample);
-                sim_udp_name = sample.name;
-            }
-        }
-
-        ArmDelta left_cmd{};
-        ArmDelta right_cmd{};
-        const bool have_vr = remote_online && remote_data.size() == 48u * 7u;
-        if (have_vr) {
-            vr_handler_.processRawData(remote_data, left_cmd, right_cmd);
-        }
-
-        const bool left_action = have_vr && left_cmd.action_flag;
-        const bool left_action_rising = left_action && !left_action_was_active;
-        const bool x_pressed = have_vr && left_cmd.init_flag;
-        const bool x_rising = x_pressed && !x_was_pressed;
-
-        if (x_rising) {
-            current_cmd = read_left_joints_from_arm_in(dc); //目标
-            const auto actual = read_left_joints_actual(dc, ar5_arm_driver);//实际
-            if (!joints_are_finite(current_cmd)) {
-                current_cmd = actual;
-            }
-            if (!joints_are_finite(current_cmd)) {
-                current_cmd = home;
-            }
-            desired_target = home;
-            last_success_target = home;
-            anchor_joints = actual;
-            configure_vr_filters(vr_filters_left_, current_cmd);
-            left_home_active = true;
-
-            if (vr_teleop_log_.is_open()) {
-                vr_teleop_log_ << "[" << now_string_ms() << "] X_HOME_START"
-                                << " tick=" << tick
-                                << " current_cmd_deg=" << fmt_joint_deg(current_cmd)
-                                << " actual_deg=" << fmt_joint_deg(actual)
-                                << " home_deg=" << fmt_joint_deg(home)
-                                << std::endl;
-            }
-        }
-
-        if (left_action_rising) {
-            bool anchor_used_sdk_actual = false;
-            const auto actual = read_left_joints_actual(dc, ar5_arm_driver, &anchor_used_sdk_actual);
-            current_cmd = read_left_joints_from_arm_in(dc);
-            if (!joints_are_finite(current_cmd)) {
-                current_cmd = actual;
-            }
-            if (!joints_are_finite(current_cmd)) {
-                current_cmd = last_success_target;
-            }
-
-            anchor_joints = actual;
-            if (!joints_are_finite(anchor_joints)) {
-                anchor_joints = current_cmd;
-            }
-            last_success_target = anchor_joints;
-            desired_target = anchor_joints;
-            configure_vr_filters(vr_filters_left_, current_cmd);
-            left_home_active = false;
-
-            rokae::CartesianPosition anchor_pose{};
-            int fk_code = 0;
-            std::string fk_message;
-            const bool fk_ok = ar5_arm_driver->calcFkLeft(
-                anchor_joints, anchor_pose, fk_code, fk_message);
-
-            Eigen::Vector3d vr_abs_pos = Eigen::Vector3d::Zero();
-            Eigen::Matrix3d vr_abs_rot = Eigen::Matrix3d::Identity();
-            const bool have_abs_vr_pose =
-                extract_left_vr_pose(remote_data, vr_abs_pos, vr_abs_rot);
-            const VrPoseDebug anchor_vr_debug =
-                make_vr_pose_debug(remote_data, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
-            if (anchor_vr_debug.valid) {
-                left_anchor_raw_pos_m = anchor_vr_debug.raw_pos_m;
-                left_anchor_vrhandler_pos_m = anchor_vr_debug.vrhandler_pos_m;
-            }
-
-            if (vr_teleop_log_.is_open()) {
-                write_log_separator(vr_teleop_log_, "LB_PRESS_ANCHOR", tick);
-                vr_teleop_log_ << "[" << now_string_ms() << "] LB_PRESS_ANCHOR"
-                                << " tick=" << tick
-                                << " source=" << (vr_teleop_sim_udp_ ? "SIM_UDP" : "VR")
-                                << " sim_sample=" << sim_udp_name
-                                << " raw_size=" << remote_data.size()
-                                << " anchor_used_sdk_actual=" << (anchor_used_sdk_actual ? 1 : 0)
-                                << " have_abs_vr_pose=" << (have_abs_vr_pose ? 1 : 0)
-                                << " fk_ok=" << (fk_ok ? 1 : 0)
-                                << " fk_code=" << fk_code
-                                << "\n";
-                vr_teleop_log_ << "    vr_left_abs_pos_control_frame_m="
-                                << fmt_vec3(vr_abs_pos, 6) << "\n";
-                vr_teleop_log_ << "    udp_raw_abs_pos_m="
-                                << (anchor_vr_debug.valid ? fmt_vec3(anchor_vr_debug.raw_pos_m, 6) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    udp_raw_abs_rotvec_deg="
-                                << (anchor_vr_debug.valid ? fmt_rotvec_deg(anchor_vr_debug.raw_rot, 2) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    vrhandler_abs_pos_m="
-                                << (anchor_vr_debug.valid ? fmt_vec3(anchor_vr_debug.vrhandler_pos_m, 6) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    vrhandler_abs_rotvec_deg="
-                                << (anchor_vr_debug.valid ? fmt_rotvec_deg(anchor_vr_debug.vrhandler_rot, 2) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    remote_delta_pos_mm="
-                                << fmt_vec3(left_cmd.pos_delta, 3) << "\n";
-                vr_teleop_log_ << "    anchor_joint_deg="
-                                << fmt_joint_deg(anchor_joints) << "\n";
-                vr_teleop_log_ << "    current_cmd_deg="
-                                << fmt_joint_deg(current_cmd) << "\n";
-                vr_teleop_log_ << "    anchor_fk="
-                                << (fk_ok ? fmt_pose_m_rad(anchor_pose) : fk_message)
-                                << "\n";
-                vr_teleop_log_.flush();
-            }
-        }
-
-        if (left_action) {
-            left_home_active = false;
-
-            if (ik_inflight &&
-                ik_future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-                const ArmNodeIkResult result = ik_future.get();
-                ik_inflight = false;
-
-                if (result.generation >= accepted_ik_generation) {
-                    accepted_ik_generation = result.generation;
-                    last_ik_success = result.success && joints_are_finite(result.solution);
-                    last_ik_solver_code = result.solver_code;
-                    last_ik_message = result.message;
-                    last_ik_seed = result.seed;
-                    last_ik_anchor = result.anchor_joints;
-                    last_ik_solution = result.solution;
-                    last_ik_delta = result.delta;
-                    last_ik_anchor_pose_valid = result.anchor_pose_valid;
-                    last_ik_target_pose_valid = result.target_pose_valid;
-                    last_ik_anchor_pose = result.anchor_pose;
-                    last_ik_target_pose = result.target_pose;
-                    if (result.success && joints_are_finite(result.solution)) {
-                        last_success_target = result.solution;
-                        desired_target = result.solution;
-                    }
-
-                    if (vr_teleop_log_.is_open() &&
-                        (result.success || (tick % 25) == 0)) {
-                        write_log_separator(vr_teleop_log_, "IK_RESULT", tick);
-                        vr_teleop_log_ << "[" << now_string_ms() << "] IK_RESULT"
-                                        << " tick=" << tick
-                                        << " gen=" << result.generation
-                                        << " success=" << (result.success ? 1 : 0)
-                                        << " code=" << result.solver_code
-                                        << " delta_mm=["
-                                        << result.delta(0, 3) << ", "
-                                        << result.delta(1, 3) << ", "
-                                        << result.delta(2, 3) << "]"
-                                        << "\n";
-                        vr_teleop_log_ << "    msg=" << result.message << "\n";
-                        vr_teleop_log_ << "    chain=anchor_joint_deg + arm-node cartesian delta -> official FK/IK -> ik_solution_deg\n";
-                        vr_teleop_log_ << "    ik_delta_meaning=base-frame translation mm and rotation matrix sent to AR5::solveDeltaIkLeft\n";
-                        vr_teleop_log_ << "    target_deg="
-                                        << fmt_joint_deg(last_success_target) << "\n";
-                        vr_teleop_log_ << "    target_deg_meaning=latest accepted official IK joint target before 8ms joint filter\n";
-                        vr_teleop_log_ << "    ik_anchor_joint_deg="
-                                        << fmt_joint_deg(result.anchor_joints) << "\n";
-                        vr_teleop_log_ << "    ik_seed_deg="
-                                        << fmt_joint_deg(result.seed) << "\n";
-                        vr_teleop_log_ << "    ik_solution_deg="
-                                        << fmt_joint_deg(result.solution) << "\n";
-                        vr_teleop_log_ << "    ik_anchor_pose="
-                                        << (result.anchor_pose_valid
-                                                ? fmt_pose_m_rad(result.anchor_pose)
-                                                : std::string("nan"))
-                                        << "\n";
-                        vr_teleop_log_ << "    ik_target_pose="
-                                        << (result.target_pose_valid
-                                                ? fmt_pose_m_rad(result.target_pose)
-                                                : std::string("nan"))
-                                        << "\n";
-                        if (result.anchor_pose_valid && result.target_pose_valid) {
-                            vr_teleop_log_ << "    ik_pose_delta_m=["
-                                            << (result.target_pose.trans[0] - result.anchor_pose.trans[0]) << ", "
-                                            << (result.target_pose.trans[1] - result.anchor_pose.trans[1]) << ", "
-                                            << (result.target_pose.trans[2] - result.anchor_pose.trans[2]) << "]\n";
-                        }
-                        vr_teleop_log_.flush();
-                    }
-                }
-            }
-
-            const auto now = std::chrono::steady_clock::now();
-            const bool ik_due =
-                !ik_inflight &&
-                (last_ik_request_time == std::chrono::steady_clock::time_point::min() ||
-                 now - last_ik_request_time >=
-                     std::chrono::milliseconds(vr_teleop_ik_period_ms_));
-            if (ik_due) {
-                const auto seed = last_success_target;
-                start_ik_request(left_cmd, seed, anchor_joints, ++ik_generation);
-            }
-        } else {
-            if (ik_inflight &&
-                ik_future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-                (void)ik_future.get();
-                ik_inflight = false;
-            }
-
-            if (!left_home_active) {
-                const auto actual = read_left_joints_actual(dc, ar5_arm_driver);
-                if (joints_are_finite(actual)) {
-                    current_cmd = actual;
-                    last_success_target = actual;
-                    desired_target = actual;
-                    anchor_joints = actual;
-                    configure_vr_filters(vr_filters_left_, current_cmd);
-                    write_left_joint_command(dc, current_cmd);
-                }
-            }
-        }
-
-        if (left_home_active &&
-            max_abs_joint_diff(read_left_joints_actual(dc, ar5_arm_driver), home) <= kHomeReachTolRad) {
-            left_home_active = false;
-            const auto actual = read_left_joints_actual(dc, ar5_arm_driver);
-            current_cmd = actual;
-            anchor_joints = actual;
-            last_success_target = actual;
-            desired_target = actual;
-            configure_vr_filters(vr_filters_left_, current_cmd);
-
-            if (vr_teleop_log_.is_open()) {
-                vr_teleop_log_ << "[" << now_string_ms() << "] X_HOME_DONE"
-                                << " tick=" << tick
-                                << " actual_deg=" << fmt_joint_deg(actual)
-                                << std::endl;
-            }
-        }
-
-        if (left_home_active || left_action) {
-            current_cmd = read_left_joints_from_arm_in(dc);
-            if (!joints_are_finite(current_cmd)) {
-                current_cmd = read_left_joints_actual(dc, ar5_arm_driver);
-            }
-            if (!joints_are_finite(current_cmd)) {
-                current_cmd = desired_target;
-            }
-
-            const std::array<double, kArmDof> cmd_before_filter = current_cmd;
-            current_cmd = filter_next_command(vr_filters_left_, current_cmd, desired_target);
-            write_left_joint_command(dc, current_cmd);
-            const auto actual_after_write = read_left_joints_actual(dc, ar5_arm_driver);
-            rokae::CartesianPosition actual_pose_after_write{};
-            int actual_fk_code = 0;
-            std::string actual_fk_message;
-            const bool actual_fk_ok = ar5_arm_driver->calcFkLeft(
-                actual_after_write, actual_pose_after_write, actual_fk_code, actual_fk_message);
-            const VrPoseDebug vr_debug =
-                make_vr_pose_debug(remote_data, left_anchor_raw_pos_m, left_anchor_vrhandler_pos_m);
-
-            if (vr_teleop_log_.is_open() && ((tick % 10) == 0 || left_action_rising || x_rising)) {
-                write_log_separator(vr_teleop_log_, "CMD", tick);
-                vr_teleop_log_ << "[" << now_string_ms() << "] CMD"
-                                << " tick=" << tick
-                                << " source=" << (vr_teleop_sim_udp_ ? "SIM_UDP" : "VR")
-                                << " sim_sample=" << sim_udp_name
-                                << " action=" << (left_action ? 1 : 0)
-                                << " home=" << (left_home_active ? 1 : 0)
-                                << " ik_inflight=" << (ik_inflight ? 1 : 0)
-                                << " vr_delta_mm=" << fmt_vec3(left_cmd.pos_delta, 2)
-                                << "\n";
-                vr_teleop_log_ << "    udp_raw_abs_pos_m="
-                                << (vr_debug.valid ? fmt_vec3(vr_debug.raw_pos_m, 6) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    udp_raw_delta_mm_from_LB_anchor="
-                                << (vr_debug.valid ? fmt_vec3(vr_debug.raw_delta_mm, 2) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    udp_raw_rotvec_deg="
-                                << (vr_debug.valid ? fmt_rotvec_deg(vr_debug.raw_rot, 2) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    vrhandler_abs_pos_m="
-                                << (vr_debug.valid ? fmt_vec3(vr_debug.vrhandler_pos_m, 6) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    vrhandler_delta_mm_from_LB_anchor="
-                                << (vr_debug.valid ? fmt_vec3(vr_debug.vrhandler_delta_mm, 2) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    vrhandler_rotvec_deg="
-                                << (vr_debug.valid ? fmt_rotvec_deg(vr_debug.vrhandler_rot, 2) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    arm_node_ik_delta_mm=["
-                                << last_ik_delta(0, 3) << ", "
-                                << last_ik_delta(1, 3) << ", "
-                                << last_ik_delta(2, 3) << "]\n";
-                vr_teleop_log_ << "    arm_node_ik_delta_meaning=VRHandler pos_delta -> make_rokae_delta_from_vr() -> official IK base-frame target delta\n";
-                vr_teleop_log_ << "    target_deg=" << fmt_joint_deg(desired_target) << "\n";
-                vr_teleop_log_ << "    target_deg_meaning=latest accepted official IK solution; not directly sent until filtered\n";
-                vr_teleop_log_ << "    cmd_before_filter_deg=" << fmt_joint_deg(cmd_before_filter) << "\n";
-                vr_teleop_log_ << "    shm_cmd_deg=" << fmt_joint_deg(current_cmd) << "\n";
-                vr_teleop_log_ << "    shm_cmd_meaning=8ms filter output written to shmArmIn.left_arm_joints; RT thread sends this with sendCommand()\n";
-                vr_teleop_log_ << "    actual_deg=" << fmt_joint_deg(actual_after_write) << "\n";
-                vr_teleop_log_ << "    actual_pose="
-                                << (actual_fk_ok ? fmt_pose_m_rad(actual_pose_after_write) : actual_fk_message)
-                                << "\n";
-                vr_teleop_log_ << "    target_pose_from_last_ik="
-                                << (last_ik_target_pose_valid ? fmt_pose_m_rad(last_ik_target_pose) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_ << "    anchor_pose_from_last_ik="
-                                << (last_ik_anchor_pose_valid ? fmt_pose_m_rad(last_ik_anchor_pose) : std::string("nan"))
-                                << "\n";
-                vr_teleop_log_.flush();
-            }
-
-            if (vr_teleop_cycle_log_.is_open()) {
-                vr_teleop_cycle_log_
-                    << now_string_ms()
-                    << "," << tick
-                    << "," << (left_home_active ? "home" : "teleop")
-                    << "," << (vr_teleop_sim_udp_ ? "SIM_UDP" : "VR")
-                    << "," << sim_udp_name;
-                csv_bool(vr_teleop_cycle_log_, have_vr);
-                csv_bool(vr_teleop_cycle_log_, left_action);
-                csv_bool(vr_teleop_cycle_log_, left_action_rising);
-                csv_bool(vr_teleop_cycle_log_, left_home_active);
-                csv_bool(vr_teleop_cycle_log_, ik_inflight);
-                vr_teleop_cycle_log_
-                    << "," << ik_generation
-                    << "," << accepted_ik_generation;
-                csv_bool(vr_teleop_cycle_log_, last_ik_success);
-                vr_teleop_cycle_log_ << "," << last_ik_solver_code;
-                csv_vec3(vr_teleop_cycle_log_, left_cmd.pos_delta);
-                csv_delta_xyz_mm(vr_teleop_cycle_log_, last_ik_delta);
-                csv_joint_deg(vr_teleop_cycle_log_, actual_after_write);
-                csv_joint_deg(vr_teleop_cycle_log_, cmd_before_filter);
-                csv_joint_deg(vr_teleop_cycle_log_, desired_target);
-                csv_joint_deg(vr_teleop_cycle_log_, current_cmd);
-                csv_joint_deg(vr_teleop_cycle_log_, last_ik_anchor);
-                csv_joint_deg(vr_teleop_cycle_log_, last_ik_seed);
-                csv_joint_deg(vr_teleop_cycle_log_, last_ik_solution);
-                csv_pose_or_nan(vr_teleop_cycle_log_, last_ik_anchor_pose, last_ik_anchor_pose_valid);
-                csv_pose_or_nan(vr_teleop_cycle_log_, last_ik_target_pose, last_ik_target_pose_valid);
-                csv_bool(vr_teleop_cycle_log_, last_ik_anchor_pose_valid);
-                csv_bool(vr_teleop_cycle_log_, last_ik_target_pose_valid);
-                std::string sanitized_msg = last_ik_message;
-                std::replace(sanitized_msg.begin(), sanitized_msg.end(), ',', ';');
-                std::replace(sanitized_msg.begin(), sanitized_msg.end(), '\n', ' ');
-                vr_teleop_cycle_log_ << "," << sanitized_msg << std::endl;
-            }
-        }
-
-        left_action_was_active = left_action;
-        x_was_pressed = x_pressed;
-        ++tick;
-
-        const auto elapsed = std::chrono::steady_clock::now() - cycle_begin;
-        const auto period = std::chrono::milliseconds(kVrWriterPeriodMs);
-        if (elapsed < period) {
-            std::this_thread::sleep_for(period - elapsed);
-        }
-    }
-
-    RCLCPP_INFO(this->get_logger(), "arm-node VR teleop planner stopped");
-}
-
-// void RokaeArmDriverNode::vr_control_loop() {
-
-//     std::cout << "servo move mode  in vr_control_loop" << std::endl;
-//     std::vector<float> act_joint(7, 0.0f);
-//     std::vector<float> act_cart(6, 0.0f);
-//     std::vector<float> act_quat(7, 0.0f);
-//     std::error_code ec;
-//     const auto cycle = std::chrono::milliseconds(8);
-
-//     while (rclcpp::ok() && vr_control_active_.load()) {
-//         const auto cycle_begin = std::chrono::steady_clock::now();
-//         Data::armStruct arm_in{};
-//         Data::armStruct arm_out{};
-
-//         dc.shmArmIn.get(&arm_in);
-
-//         if (!ar5_arm_driver->setJointServo(arm_in.left_arm_joints, arm_in.right_arm_joints)) {
-//             std::this_thread::sleep_for(cycle);
-//             continue;
-//         }
-//         ec.clear();
-
-//         if (ar5_arm_driver->getMotorActual(act_joint, act_cart, act_quat, ec)) {
-//             for (int i = 0; i < 7; ++i) {
-//                 arm_out.left_arm_joints[i] = act_joint[i];
-//                 arm_out.right_arm_joints[i] = 0.0;
-//             }
-//             for (int i = 0; i < 6; ++i) {
-//                 arm_out.left_arm_cart[i] = act_cart[i];
-//                 arm_out.right_arm_cart[i] = 0.0;
-//             }
-//             dc.shmArmOut.set(&arm_out);
-//         }
-
-//         const auto elapsed = std::chrono::steady_clock::now() - cycle_begin;
-//         if (elapsed < cycle) {
-//             std::this_thread::sleep_for(cycle - elapsed);
-//         }
-//     }
-// }
-
-/**
- * @brief 处理伺服运动使能服务请求
- */
-// void RokaeArmDriverNode::handle_servo_move_enable(
-//     const std::shared_ptr<arm_common::srv::ServoMoveEnable::Request> req,
-//     std::shared_ptr<arm_common::srv::ServoMoveEnable::Response> res){
-        
-//     if (!arm_driver_initialized_ || ar5_arm_driver == nullptr) {
-//                 res->error_code = 1;
-//                 res->error_msg = "arm driver not initialized";
-//                 return;
-//     }
-//     // 修改：切进伺服前先同步当前关节到 shmArmIn，避免第一帧读到旧值或 0 值
-//     if (req->enable) {
-//         Data::armStruct arm_now{};
-//         Data::armStruct arm_cmd{};
-
-//         dc.shmArmOut.get(&arm_now);
-//         std::memcpy(arm_cmd.left_arm_joints, arm_now.left_arm_joints, sizeof(arm_now.left_arm_joints));
-//         std::memset(arm_cmd.right_arm_joints, 0, sizeof(arm_cmd.right_arm_joints));
-//         std::memset(arm_cmd.left_arm_cart, 0, sizeof(arm_cmd.left_arm_cart));
-//         std::memset(arm_cmd.right_arm_cart, 0, sizeof(arm_cmd.right_arm_cart));
-//         dc.shmArmIn.set(&arm_cmd);
-//     }
-
-//     const bool ok = ar5_arm_driver->switchServoMode(req->enable);
-
-//     res->error_code = ok ? 0u : 1u;
-//     res->error_msg = ok
-//         ? (req->enable ? "servo mode enabled" : "servo mode disabled")
-//         : (req->enable ? "failed to enable servo mode" : "failed to disable servo mode");
-// }
 void RokaeArmDriverNode::handle_servo_move_enable(
     const std::shared_ptr<arm_common::srv::ServoMoveEnable::Request> req,
     std::shared_ptr<arm_common::srv::ServoMoveEnable::Response> res) {
@@ -3350,7 +1895,7 @@ void RokaeArmDriverNode::handle_servo_move_enable(
 
     // 修改：servo 使能不再改写目标关节，目标值以上一次 /arm/set_joint 或外部 shm 写入为准
 
-    const bool ok = ar5_arm_driver->switchServoMode(req->enable);
+    const bool ok = ar5_arm_driver->switchServoMode_vr(req->enable);
 
     res->error_code = ok ? 0u : 1u;
     res->error_msg = ok
@@ -3499,6 +2044,27 @@ void RokaeArmDriverNode::publish_arm_info_callback()
         }
 
         arm_info_pub_->publish(*arm_info_msg);
+
+        control_profile_common::msg::ControlProfile control_profile_msg;
+        control_profile_msg.header.stamp = this->now();
+        control_profile_msg.owner = "arm";
+        control_profile_msg.profile = "none";
+        control_profile_msg.active = false;
+        control_profile_msg.mode = arm_info_msg->arm_mode;
+        control_profile_msg.period_s = 0.0;
+        if (arm_driver_initialized_ && ar5_arm_driver != nullptr)
+        {
+            const auto profile_status =
+                ar5_arm_driver->getControlProfileStatus();
+            control_profile_msg.profile = profile_status.profile;
+            control_profile_msg.active = profile_status.active;
+            control_profile_msg.mode = profile_status.mode;
+            control_profile_msg.period_s = profile_status.period_s;
+            control_profile_msg.config_revision = profile_status.config_revision;
+            control_profile_msg.config_fingerprint =
+                profile_status.config_fingerprint;
+        }
+        control_profile_pub_->publish(control_profile_msg);
     }
     catch (const std::exception &e){
         RCLCPP_ERROR(this->get_logger(), "Failed to publish arm info: %s", e.what());
@@ -3508,9 +2074,11 @@ void RokaeArmDriverNode::publish_arm_info_callback()
 void RokaeArmDriverNode::handle_arm_set_joints(
     const shared_ptr<arm_common::srv::SetJoints::Request> request,
     shared_ptr<arm_common::srv::SetJoints::Response> response){
+    response->message.clear();
 
     if (!arm_driver_initialized_){
         response->success = false;
+        response->message = "arm driver not initialized";
         RCLCPP_WARN(this->get_logger(), "Arm driver not initialized yet.");
         return;
     }
@@ -3519,12 +2087,14 @@ void RokaeArmDriverNode::handle_arm_set_joints(
     if (request->zone < 0.0f){
         RCLCPP_ERROR(this->get_logger(), "Invalid zone value. It must be ≥ 0.");
         response->success = false;
+        response->message = "invalid zone value";
         return;
     }
 
     if (request->joints_left.size() != 7){
         RCLCPP_ERROR(this->get_logger(), "Invalid joint count. Expected 7 joints per arm.");
         response->success = false;
+        response->message = "invalid left joint count";
         return;
     }
 
@@ -3557,6 +2127,9 @@ void RokaeArmDriverNode::handle_arm_set_joints(
         //right_thread.join();
 
         zoneMet = result_left.load(); //&& result_right;
+        if (!zoneMet) {
+            response->message = "setJoint_left failed; check arm driver log";
+        }
     }
 
     else
@@ -3568,6 +2141,7 @@ void RokaeArmDriverNode::handle_arm_set_joints(
         {
             RCLCPP_ERROR(this->get_logger(), "Failed to start joint movement");
             response->success = false;
+            response->message = "setJoint_left failed to start non-blocking movement";
             return;
         }
 
@@ -3600,6 +2174,11 @@ void RokaeArmDriverNode::handle_arm_set_joints(
         }
     }
     response->success = zoneMet;
+    if (zoneMet) {
+        response->message = "set_joint home/move reached target";
+    } else if (response->message.empty()) {
+        response->message = "set_joint failed to reach target";
+    }
 
     if (zoneMet) {
         Data::armStruct arm_cmd{};
@@ -3624,19 +2203,6 @@ void RokaeArmDriverNode::handle_arm_set_joints(
 
     RCLCPP_INFO(this->get_logger(), "Service returned with zone_met=%s", zoneMet ? "true" : "false");
 }
-
-// void RokaeArmDriverNode::handle_arm_set_cart(
-//     const std::shared_ptr<arm_common::srv::SetCartesion::Request> request,
-//     std::shared_ptr<arm_common::srv::SetCartesion::Response> response) {
-//     (void)request;
-//     response->success = false;
-//     response->message =
-//         "ROKAE 7-axis MoveL requires elbow. Use /arm/set_cart_rokae.";
-//     RCLCPP_ERROR(this->get_logger(),
-//                  "Legacy /arm/set_cart is unsupported on ROKAE 7-axis. "
-//                  "Use /arm/set_cart_rokae.");
-// }
-
 
 void RokaeArmDriverNode::handle_arm_set_cart(
     const std::shared_ptr<arm_common::srv::SetCartesianWithElbow::Request> request,
@@ -3707,7 +2273,7 @@ void RokaeArmDriverNode::handle_arm_set_cart(
                 }
             } // 锁释放
 
-            float leftDist = ar5_arm_driver->calCartesionDistances(curt_xyz_left, tar_xyz_left);
+            float leftDist = cartesian_distance(curt_xyz_left, tar_xyz_left);
             // RCLCPP_INFO(this->get_logger(), "Cartesian distances - Left: %.4f, Right: %.4f",
             //             leftDist, rightDist);
             bool leftOk = (leftDist <= request->zone) || (leftDist <= MIN_THRESHOLD_CARTESIAN);
@@ -3726,19 +2292,6 @@ void RokaeArmDriverNode::handle_arm_set_cart(
     RCLCPP_INFO(this->get_logger(), "Service returned with zone_met=%s", zoneMet ? "true" : "false");
 
 }
-
-// void RokaeArmDriverNode::handle_arm_set_circular(
-//     const std::shared_ptr<arm_common::srv::SetCircular::Request> request,
-//     std::shared_ptr<arm_common::srv::SetCircular::Response> response) {
-//     (void)request;
-//     response->success = false;
-//     response->message =
-//         "ROKAE 7-axis MoveC requires elbow. Use /arm/set_circular_rokae.";
-//     RCLCPP_ERROR(this->get_logger(),
-//                  "Legacy /arm/set_circular is unsupported on ROKAE 7-axis. "
-//                  "Use /arm/set_circular_rokae.");
-// }
-
 
 void RokaeArmDriverNode::handle_arm_set_circular(
     const std::shared_ptr<arm_common::srv::SetCircularWithElbow::Request> request,
@@ -3812,7 +2365,7 @@ void RokaeArmDriverNode::handle_arm_set_circular(
                 }
             } // 锁释放
 
-            float leftDist = ar5_arm_driver->calCartesionDistances(cur_xyz_left, tar_xyz_left);
+            float leftDist = cartesian_distance(cur_xyz_left, tar_xyz_left);
             // RCLCPP_INFO(this->get_logger(), "Circular move Cartesian distances - Left: %.4f, Right: %.4f",
             //             leftDist, rightDist);
             bool leftOk = (leftDist <= request->zone) || (leftDist <= MIN_THRESHOLD_CARTESIAN);
@@ -3891,52 +2444,6 @@ void RokaeArmDriverNode::handle_arm_set_speed(
 
 }
 
-// void RokaeArmDriverNode::handle_arm_switch_servo(
-//     const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
-//     std::shared_ptr<arm_common::srv::SwitchServo::Response> response) {
-
-//     if (!arm_driver_initialized_) {
-//         response->success = false;
-//         response->message = "arm driver not initialized";
-//         RCLCPP_WARN(this->get_logger(), "Arm driver not initialized yet.");
-//         return;
-//     }
-
-//     if (request->servo_mode) {
-//         Data::armStruct arm_now{};
-//         Data::armStruct arm_cmd{};
-
-//         dc.shmArmOut.get(&arm_now);
-//         std::memcpy(arm_cmd.left_arm_joints, arm_now.left_arm_joints, sizeof(arm_now.left_arm_joints));
-//         std::memcpy(arm_cmd.right_arm_joints, arm_now.right_arm_joints, sizeof(arm_now.right_arm_joints));
-//         dc.shmArmIn.set(&arm_cmd);
-
-//         if (!ar5_arm_driver->switchServoMode(true)) {
-//             response->success = false;
-//             response->message = "failed to enable servo mode";
-//             return;
-//         }
-
-//         if (!vr_control_active_.exchange(true)) {
-//             if (vr_control_thread_.joinable()) {
-//                 vr_control_thread_.join();
-//             }
-//             vr_control_thread_ = std::thread(&RokaeArmDriverNode::vr_control_loop, this);
-//         }
-
-//         response->success = true;
-//         response->message = "servo mode enabled";
-//         return;
-//     }
-
-//     vr_control_active_ = false;
-//     if (vr_control_thread_.joinable()) {
-//         vr_control_thread_.join();
-//     }
-
-//     response->success = ar5_arm_driver->switchServoMode(false);
-//     response->message = response->success ? "servo mode disabled" : "failed to disable servo mode";
-// }
 void RokaeArmDriverNode::handle_arm_switch_servo(
     const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
     std::shared_ptr<arm_common::srv::SwitchServo::Response> response) {
@@ -3948,36 +2455,20 @@ void RokaeArmDriverNode::handle_arm_switch_servo(
         return;
     }
 
-    std::string servo_impl = "v1";
-    this->get_parameter("switch_servo_impl", servo_impl);
-
-    bool ok = false;
-    if (servo_impl == "v3") {
-        ok = ar5_arm_driver->switchServoMode_v3(request->servo_mode);
-    } else if (servo_impl == "v4") {
-        ok = ar5_arm_driver->switchServoMode_v4(request->servo_mode);
-    } else if (servo_impl == "v5") {
-        ok = ar5_arm_driver->switchServoMode_v5(request->servo_mode);
-    } else if (servo_impl == "v6") {
-        ok = ar5_arm_driver->switchServoMode_v6(request->servo_mode);
-    } else if (servo_impl == "v7") {
-        ok = ar5_arm_driver->switchServoMode_v7(request->servo_mode);
-    } else {
-        ok = ar5_arm_driver->switchServoMode(request->servo_mode);
-    }
+    const bool ok = ar5_arm_driver->switchServoMode_vr(request->servo_mode);
 
     response->success = ok;
     response->message = ok
         ? (request->servo_mode
-               ? ("servo mode enabled (" + servo_impl + ")")
-               : ("servo mode disabled (" + servo_impl + ")"))
+               ? "servo mode enabled (VR joint)"
+               : "servo mode disabled (VR joint)")
         : (request->servo_mode
-               ? ("failed to enable servo mode (" + servo_impl + ")")
-               : ("failed to disable servo mode (" + servo_impl + ")"));
+               ? "failed to enable servo mode (VR joint)"
+               : "failed to disable servo mode (VR joint)");
 }
 
-// VLA 专用伺服模式服务：始终走 switchServoMode_VLA(40ms 周期)，与 /arm/switch_servo(默认 v4, 8ms)
-// 完全独立，互不影响。VLA 推理节点(execute_openpi_rokae.py)调用本服务而非 /arm/switch_servo。
+// VLA 兼容伺服服务：始终走 switchServoMode_VLA(joint ServoJ target tracking)，
+// 与 /arm/switch_servo(VR 8ms) 完全独立，互不影响。VLA 推理节点调用本服务而非 /arm/switch_servo。
 void RokaeArmDriverNode::handle_arm_switch_servo_vla(
     const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
     std::shared_ptr<arm_common::srv::SwitchServo::Response> response) {
@@ -3998,7 +2489,7 @@ void RokaeArmDriverNode::handle_arm_switch_servo_vla(
                                : "failed to disable servo mode (VLA)");
 }
 
-// RL 调试专用伺服服务：始终走 switchServoMode_RL(暂同 v4 8ms)。和 /arm/switch_servo、/arm/switch_servo_vla 独立。
+// RL 调试专用伺服服务：始终走 switchServoMode_RL(Cartesian ServoL)。和 /arm/switch_servo、/arm/switch_servo_vla 独立。
 void RokaeArmDriverNode::handle_arm_switch_servo_rl(
     const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
     std::shared_ptr<arm_common::srv::SwitchServo::Response> response) {
@@ -4017,6 +2508,47 @@ void RokaeArmDriverNode::handle_arm_switch_servo_rl(
         ? (request->servo_mode ? "servo mode enabled (RL)" : "servo mode disabled (RL)")
         : (request->servo_mode ? "failed to enable servo mode (RL)"
                                : "failed to disable servo mode (RL)");
+}
+
+void RokaeArmDriverNode::handle_arm_switch_servo_profile(
+    const std::string &profile,
+    const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
+    std::shared_ptr<arm_common::srv::SwitchServo::Response> response) {
+
+    if (!arm_driver_initialized_) {
+        response->success = false;
+        response->message = "arm driver not initialized";
+        RCLCPP_WARN(this->get_logger(), "Arm driver not initialized yet.");
+        return;
+    }
+
+    bool ok = false;
+    if (profile == "vr_joint") {
+        ok = ar5_arm_driver->switchServoModeVrJoint(request->servo_mode);
+    } else if (profile == "vr_cart") {
+        ok = ar5_arm_driver->switchServoModeVrCart(request->servo_mode);
+    } else if (profile == "vla_joint") {
+        ok = ar5_arm_driver->switchServoModeVlaJoint(request->servo_mode);
+    } else if (profile == "vla_cart") {
+        ok = ar5_arm_driver->switchServoModeVlaCart(request->servo_mode);
+    } else if (profile == "rl_joint") {
+        ok = ar5_arm_driver->switchServoModeRlJoint(request->servo_mode);
+    } else if (profile == "rl_cart") {
+        ok = ar5_arm_driver->switchServoModeRlCart(request->servo_mode);
+    } else {
+        response->success = false;
+        response->message = "unsupported servo profile: " + profile;
+        return;
+    }
+
+    response->success = ok;
+    response->message = ok
+        ? (request->servo_mode
+               ? "servo mode enabled (" + profile + ")"
+               : "servo mode disabled (" + profile + ")")
+        : (request->servo_mode
+               ? "failed to enable servo mode (" + profile + ")"
+               : "failed to disable servo mode (" + profile + ")");
 }
 
 void RokaeArmDriverNode::handle_arm_servo_move(

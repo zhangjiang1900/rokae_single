@@ -1,10 +1,19 @@
 from typing import Dict
 
 import numpy as np
-import tree
 from typing_extensions import override
 
 import base_policy as _base_policy
+
+
+def _map_structure(fn, value):
+    if isinstance(value, dict):
+        return {k: _map_structure(fn, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_map_structure(fn, v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_map_structure(fn, v) for v in value)
+    return fn(value)
 
 
 class ActionChunkBroker(_base_policy.BasePolicy):
@@ -35,7 +44,7 @@ class ActionChunkBroker(_base_policy.BasePolicy):
             else:
                 return x
 
-        results = tree.map_structure(slicer, self._last_results)
+        results = _map_structure(slicer, self._last_results)
         self._cur_step += 1
 
         if self._cur_step >= self._action_horizon:

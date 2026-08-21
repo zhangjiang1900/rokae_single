@@ -18,7 +18,8 @@ ARM_IN_KEY = sysv_ipc.ftok("/home", 2179)
 ARM_OUT_KEY = sysv_ipc.ftok("/home", 2180)
 
 # 数据结构大小（与C++中的armStruct匹配）
-ARM_STRUCT_SIZE = (7 + 7 + 6 + 6) * 8  # 左右臂关节(各7) + 笛卡尔坐标(各6)，每个double 8字节
+ARM_STRUCT_FORMAT = "28d2?6x"
+ARM_STRUCT_SIZE = struct.calcsize(ARM_STRUCT_FORMAT)
 
 # 固定的角度显示范围 (-π 到 π)
 MIN_ANGLE = -3.14
@@ -38,8 +39,8 @@ class SharedMemoryReader:
         pos, heart_beat = struct.unpack("ii", raw_data[:8])
         data_offset = 8 + pos * self.data_size
         data_block = raw_data[data_offset:data_offset + self.data_size]
-        # 解析armStruct: 左右臂关节(各7) + 笛卡尔坐标(各6)
-        unpacked = struct.unpack("14d6d6d", data_block)
+        # 解析armStruct: 关节、笛卡尔、左右elbow和启用标志。
+        unpacked = struct.unpack(ARM_STRUCT_FORMAT, data_block)
         return {
             "left_arm": unpacked[:7],  # 左臂关节
             "right_arm": unpacked[7:14],  # 右臂关节

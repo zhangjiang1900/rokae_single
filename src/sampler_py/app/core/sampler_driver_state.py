@@ -21,6 +21,8 @@ joints_num_for_limbs = [
     opts.robot.dof.lhand,
 ]
 
+CARTESIAN_REMOTE_CTRL_MODE = 5
+
 
 def _to_pose(raw) -> list:
     """Convert arm_quat field to float list with xyz scaled mm→m."""
@@ -87,9 +89,17 @@ class SamplerDriverState(Node):
 
         end_pose_msg = EndPos()
         end_pose_msg.ee_pose_l = _to_pose(msg.arm_quat_left)
-        end_pose_msg.ee_pose_l_exp = _to_pose(msg.arm_quat_left_exp)
+        # Cartesian mode has a real dc.armIn TCP command.  Joint mode has no
+        # Cartesian armIn command, so leave the expected TCP invalid (all
+        # zeros); bag_to_h5 will derive action/end from the recorded joint
+        # action instead of mislabelling feedback as a command.
+        end_pose_msg.ee_pose_l_exp = (
+            _to_pose(msg.arm_quat_left_exp)
+            if msg.ctrl_mode == CARTESIAN_REMOTE_CTRL_MODE
+            else [0.0] * 7
+        )
         end_pose_msg.ee_pose_r = _to_pose(msg.arm_quat_right)
-        end_pose_msg.ee_pose_r_exp = _to_pose(msg.arm_quat_right_exp)
+        end_pose_msg.ee_pose_r_exp = [0.0] * 7
         self.end_pos_pub.publish(end_pose_msg)
 
         if not self._has_chassis:

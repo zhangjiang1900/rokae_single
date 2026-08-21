@@ -50,6 +50,11 @@ namespace Plan
         // 回零到位阈值。0.01rad(0.57°)太紧：实测 J4 伺服稳态误差 0.794° 进不了带，
         // 导致 left_back_home_ 永不清除、LB 失效。放宽到 0.025rad(1.43°)覆盖该误差并留余量。
         double epsilon_ = 0.025;
+        // 命令侧回零完成计数：放宽 epsilon_ 也只是把悬崖挪远，某关节稳态误差仍可能卡在带外。
+        // 这里改为"滤波指令(命令)已到 home 并稳定若干周期即判完成"，接受 actual 残差，
+        // 彻底消除 back_home 死锁(命令已到 home、actual 到不了、LB 被锁)。另加硬超时兜底。
+        int home_settle_cnt_ = 0;   // 命令(滤波 getPosition)到达 home 的连续周期数
+        int home_active_cnt_ = 0;   // 本次回零已进行的周期数(硬超时)
         uint64_t debug_tick_ = 0;
         bool left_grab_was_active_ = false;
         bool left_gripper_open_ = false;

@@ -7,7 +7,7 @@
 #include <limits>
 #include <sstream>
 
-#include "../arm/src/rokae_kinematic_solver.hpp"
+#include "../system/src/motion/rokae_kinematic_solver_iter.hpp"
 #include "rokae/utility.h"
 
 namespace
@@ -637,11 +637,25 @@ void print_ik_summary(
   std::cout << "  ik_success   = " << (ik.ik_success ? "true" : "false") << "\n";
   std::cout << "  err_msg      = " << ik.err_msg << "\n";
   std::cout << "  IK q_end (deg): " << (ik.q_end * 180.0 / kPi).transpose() << "\n";
+  std::cout << "  Delta from current (deg): " << (dq * 180.0 / kPi).transpose() << "\n";
+  std::cout << "  Max |Delta joint| (deg): " << max_abs_dq_deg << "\n";
+
+  if (ik.ik_success) {
+    const Eigen::Matrix4d best_tool = vfa7_fk_tool(ik.q_end);
+    const Eigen::Vector3d best_tool_pos = best_tool.block<3, 1>(0, 3);
+    const Eigen::Vector3d best_tool_pos_err =
+      target_tool.block<3, 1>(0, 3) - best_tool_pos;
+    const double best_tool_rot_err = vfa7_rotation_error(
+      target_tool.block<3, 3>(0, 0),
+      best_tool.block<3, 3>(0, 0));
+    std::cout << "  Final FK xyz (mm): " << best_tool_pos.transpose() << "\n";
+    std::cout << "  Final FK error: xyz_mm=" << best_tool_pos_err.transpose()
+              << ", rotation_deg=" << rad_to_deg(best_tool_rot_err) << "\n";
+  }
+
   if (verbose) {
     std::cout << "  q_end == input = " << (exact_same_as_input ? "true" : "false") << "\n";
     std::cout << "  q_end == q_prev = " << (same_as_prev ? "true" : "false") << "\n";
-    std::cout << "  Delta q (deg): " << (dq * 180.0 / kPi).transpose() << "\n";
-    std::cout << "  Max |Delta q| (deg) = " << max_abs_dq_deg << "\n";
     print_continuity_delta("  Continuity vs q_prev:", ik.q_end, q_prev);
     std::cout << "  Candidate count = " << ik.q_all.size() << "\n";
     print_ik_candidates(ik, geom, target_virtual);
@@ -654,14 +668,6 @@ void print_ik_summary(
       }
     }
 
-    const Eigen::Matrix4d best_tool = vfa7_fk_tool(ik.q_end);
-    const Eigen::Vector3d best_tool_pos_err =
-      target_tool.block<3, 1>(0, 3) - best_tool.block<3, 1>(0, 3);
-    const double best_tool_rot_err = vfa7_rotation_error(
-      target_tool.block<3, 3>(0, 0),
-      best_tool.block<3, 3>(0, 0));
-    std::cout << "  Final FK error vs target tool (mm)= " << best_tool_pos_err.transpose()
-              << ", rot(rad)= " << best_tool_rot_err << "\n";
   }
 
   if (ik.ik_success) {
@@ -671,7 +677,9 @@ void print_ik_summary(
 
   std::cout << "\nFINAL CONCLUSION: ";
   if (ik.ik_success) {
-    if (ik.solve_source == "analytic") {
+    if (ik.solve_source == "mink-iterative") {
+      std::cout << "MINK ITERATIVE IK (system runtime path)";
+    } else if (ik.solve_source == "analytic") {
       std::cout << "GEOMETRIC / ANALYTIC IK";
     } else if (ik.solve_source == "numerical") {
       std::cout << "NUMERICAL FALLBACK (iterative)";
@@ -728,45 +736,35 @@ void print_fk_seed_block(
   const VFA7Geom geom = get_vfa7_geom();
 
   std::cout << "\n================ FK BLOCK #" << fk_index << " ================\n";
-  print_ros2_set_joint_call(q_deg);
-  std::cout << "Input joints (deg): " << q_deg.transpose() << "\n\n";
-  const Eigen::Quaterniond quat_virtual(t_virtual.block<3, 3>(0, 0));
-  std::cout << "FK Virtual Pose for IK (-ikq, mm + quaternion wxyz):\n";
-  std::cout << "-ikq " << t_virtual(0, 3) << " " << t_virtual(1, 3) << " " << t_virtual(2, 3) << " "
-            << quat_virtual.w() << " " << quat_virtual.x() << " "
-            << quat_virtual.y() << " " << quat_virtual.z() << "\n";
-  std::cout << "virtual xyz q1 q2 q3 q4 = "
-            << t_virtual(0, 3) << " " << t_virtual(1, 3) << " " << t_virtual(2, 3) << " "
-            << quat_virtual.w() << " " << quat_virtual.x() << " "
-            << quat_virtual.y() << " " << quat_virtual.z()
-            << "  # q1=w, q2=x, q3=y, q4=z\n\n";
-  std::cout << "FK Tool Pose for IK (-ikq, mm + quaternion wxyz):\n";
-  std::cout << "-ikq " << p.x() << " " << p.y() << " " << p.z() << " "
+  std::cout << "Current joints (deg): " << q_deg.transpose() << "\n";
+  std::cout << "Current FK tool xyz (mm): " << p.transpose() << "\n";
+  std::cout << "Current FK tool RPY (deg): "
+            << rad_to_deg(abc[0]) << " " << rad_to_deg(abc[1]) << " "
+            << rad_to_deg(abc[2]) << "\n";
+  std::cout << "Current FK tool quaternion (w x y z): "
             << quat.w() << " " << quat.x() << " " << quat.y() << " " << quat.z() << "\n";
-  std::cout << "xyz q1 q2 q3 q4 = "
+  std::cout << "Current FK reusable command: -ik "
             << p.x() << " " << p.y() << " " << p.z() << " "
-            << quat.w() << " " << quat.x() << " " << quat.y() << " " << quat.z()
-            << "  # q1=w, q2=x, q3=y, q4=z\n\n";
-  print_per_joint_fk_steps(q_rad, verbose);
+            << rad_to_deg(abc[0]) << " " << rad_to_deg(abc[1]) << " "
+            << rad_to_deg(abc[2]) << "\n";
+
   if (verbose) {
+    print_ros2_set_joint_call(q_deg);
+    const Eigen::Quaterniond quat_virtual(t_virtual.block<3, 3>(0, 0));
+    std::cout << "FK Virtual pose xyz+quat(wxyz): "
+              << t_virtual(0, 3) << " " << t_virtual(1, 3) << " " << t_virtual(2, 3) << " "
+              << quat_virtual.w() << " " << quat_virtual.x() << " "
+              << quat_virtual.y() << " " << quat_virtual.z() << "\n";
+    print_per_joint_fk_steps(q_rad, true);
     std::cout << "Virtual T = \n" << t_virtual << "\n\n";
     std::cout << "Tool T = \n" << t_tool << "\n\n";
     std::cout << "Tool->Virtual target T = \n" << t_target_virtual << "\n\n";
-    std::cout << "Position (mm):\n";
-    std::cout << "X = " << p.x() << ", Y = " << p.y() << ", Z = " << p.z() << "\n\n";
-    std::cout << "ABC Euler (deg):\n";
-    std::cout << "A = " << rad_to_deg(abc[0]) << ", B = " << rad_to_deg(abc[1])
-              << ", C = " << rad_to_deg(abc[2]) << "\n\n";
-    std::cout << "Quaternion:\n";
-    std::cout << "Q1 = " << quat.w() << ", Q2 = " << quat.x()
-              << ", Q3 = " << quat.y() << ", Q4 = " << quat.z() << "\n";
     std::cout << "Axis-Angle (deg): angle = " << rad_to_deg(aa.angle())
               << ", axis = [" << aa.axis().x() << ", " << aa.axis().y()
               << ", " << aa.axis().z() << "]\n";
+    std::cout << "FK model note: left-arm no-mount uses a4/a5 offsets in FK now.\n";
+    print_joint_limit_check("q_prev/input", q_rad, geom);
   }
-  std::cout << "Seed q_prev arm angle phi (rad) = " << vfa7_compute_arm_angle_from_q(q_rad) << "\n";
-  std::cout << "FK model note: left-arm no-mount uses a4/a5 offsets in FK now.\n";
-  print_joint_limit_check("q_prev/input", q_rad, geom);
 }
 
 void print_ik_block(
@@ -777,26 +775,28 @@ void print_ik_block(
 {
   const Eigen::Matrix4d t_tool = pose_to_tf_mm_rad(pose_left);
   const Eigen::Matrix4d t_target_virtual = t_tool * vfa7_tool_to_virtual();
+  const Eigen::Matrix4d current_tool = ::vfa7_fk_tool(q_prev);
+  const Eigen::Vector3d target_delta =
+    t_tool.block<3, 1>(0, 3) - current_tool.block<3, 1>(0, 3);
+  const double target_rotation_delta = vfa7_rotation_error(
+    current_tool.block<3, 3>(0, 0), t_tool.block<3, 3>(0, 0));
   const VFA7Geom geom = get_vfa7_geom();
-  const double elbow_left = vfa7_compute_arm_angle_from_q(q_prev);
   const VFA7IKSolution ik = ::vfa7_ik_tool(t_tool, q_prev);
 
   std::cout << "\n================ IK BLOCK #" << ik_index << " ================\n";
-  std::cout << "Input Cartesian pose (mm, rad): "
-            << format_pose_list_mm_rad(pose_left, 6) << "\n";
-  std::cout << "Seed q_prev (deg): " << (q_prev * 180.0 / kPi).transpose() << "\n";
-  std::cout << "Seed q_prev arm angle phi (rad) = " << elbow_left << "\n\n";
+  std::cout << "Solver: system mink iterative IK\n";
+  std::cout << "Target xyz (mm): " << t_tool.block<3, 1>(0, 3).transpose() << "\n";
+  std::cout << "Target RPY (deg): "
+            << rad_to_deg(pose_left[3]) << " " << rad_to_deg(pose_left[4]) << " "
+            << rad_to_deg(pose_left[5]) << "\n";
+  std::cout << "Current -> target xyz delta (mm): " << target_delta.transpose() << "\n";
+  std::cout << "Current -> target rotation delta (deg): "
+            << rad_to_deg(target_rotation_delta) << "\n";
+  std::cout << "Current/seed joints (deg): " << (q_prev * 180.0 / kPi).transpose() << "\n\n";
   if (verbose) {
+    std::cout << "Current tool T = \n" << current_tool << "\n\n";
     std::cout << "Tool T = \n" << t_tool << "\n\n";
     std::cout << "Tool->Virtual target T = \n" << t_target_virtual << "\n\n";
-    print_solver_dispatch_debug(t_target_virtual, q_prev, false);
-    print_analytic_chain_debug(t_target_virtual, q_prev);
-    std::cout << "Target - FK Virtual (position mm): "
-              << (t_target_virtual.block<3, 1>(0, 3) - ::vfa7_fk_virtual(q_prev).block<3, 1>(0, 3)).transpose()
-              << "\n";
-    std::cout << "Target - FK Virtual (rotation error rad): "
-              << vfa7_rotation_error(t_target_virtual.block<3, 3>(0, 0), ::vfa7_fk_virtual(q_prev).block<3, 3>(0, 0))
-              << "\n\n";
   }
   print_ik_summary(ik, q_prev, q_prev, geom, t_target_virtual, t_tool, verbose);
 }
@@ -810,28 +810,28 @@ void print_ikq_block(
 {
   const Eigen::Matrix4d t_tool = pose_to_tf_mm_quat(pos_mm, quat);
   const Eigen::Matrix4d t_target_virtual = t_tool * vfa7_tool_to_virtual();
+  const Eigen::Matrix4d current_tool = ::vfa7_fk_tool(q_prev);
+  const Eigen::Vector3d target_delta =
+    t_tool.block<3, 1>(0, 3) - current_tool.block<3, 1>(0, 3);
+  const double target_rotation_delta = vfa7_rotation_error(
+    current_tool.block<3, 3>(0, 0), t_tool.block<3, 3>(0, 0));
   const VFA7Geom geom = get_vfa7_geom();
-  const double elbow_left = vfa7_compute_arm_angle_from_q(q_prev);
   const VFA7IKSolution ik = ::vfa7_ik_tool(t_tool, q_prev);
 
   std::cout << "\n================ IK BLOCK #" << ik_index << " ================\n";
-  std::cout << "Input Cartesian pose (mm, quat): ["
+  std::cout << "Solver: system mink iterative IK\n";
+  std::cout << "Target xyz+quaternion (mm, wxyz): ["
             << pos_mm[0] << ", " << pos_mm[1] << ", " << pos_mm[2] << ", "
             << quat.w() << ", " << quat.x() << ", " << quat.y() << ", " << quat.z()
             << "]\n";
-  std::cout << "Seed q_prev (deg): " << (q_prev * 180.0 / kPi).transpose() << "\n";
-  std::cout << "Seed q_prev arm angle phi (rad) = " << elbow_left << "\n\n";
+  std::cout << "Current -> target xyz delta (mm): " << target_delta.transpose() << "\n";
+  std::cout << "Current -> target rotation delta (deg): "
+            << rad_to_deg(target_rotation_delta) << "\n";
+  std::cout << "Current/seed joints (deg): " << (q_prev * 180.0 / kPi).transpose() << "\n\n";
   if (verbose) {
+    std::cout << "Current tool T = \n" << current_tool << "\n\n";
     std::cout << "Tool T = \n" << t_tool << "\n\n";
     std::cout << "Tool->Virtual target T = \n" << t_target_virtual << "\n\n";
-    print_solver_dispatch_debug(t_target_virtual, q_prev, false);
-    print_analytic_chain_debug(t_target_virtual, q_prev);
-    std::cout << "Target - FK Virtual (position mm): "
-              << (t_target_virtual.block<3, 1>(0, 3) - ::vfa7_fk_virtual(q_prev).block<3, 1>(0, 3)).transpose()
-              << "\n";
-    std::cout << "Target - FK Virtual (rotation error rad): "
-              << vfa7_rotation_error(t_target_virtual.block<3, 3>(0, 0), ::vfa7_fk_virtual(q_prev).block<3, 3>(0, 0))
-              << "\n\n";
   }
   print_ik_summary(ik, q_prev, q_prev, geom, t_target_virtual, t_tool, verbose);
 }
@@ -1015,15 +1015,19 @@ void print_ikq_y_search_block(
 void print_usage(const char * prog)
 {
   std::cout << "Usage:\n"
-            << "  " << prog << " -fk_joint q1 q2 q3 q4 q5 q6 q7 [-ik x y z rx ry rz]...\n"
+            << "  " << prog << " -fk_joint q1 q2 q3 q4 q5 q6 q7 [-ik x y z rx_deg ry_deg rz_deg]...\n"
+            << "  " << prog << " -fk_joint q1 q2 q3 q4 q5 q6 q7 [-ik_rad x y z rx_rad ry_rad rz_rad]...\n"
             << "  " << prog << " -fk_joint q1 q2 q3 q4 q5 q6 q7 [-ikq x y z qw qx qy qz]...\n"
-            << "  " << prog << " -ik x y z rx ry rz\n"
+            << "  " << prog << " -fk_joint q1 q2 q3 q4 q5 q6 q7 -ik_y target_y_mm\n"
+            << "  " << prog << " -ik x y z rx_deg ry_deg rz_deg\n"
+            << "  " << prog << " -ik_rad x y z rx_rad ry_rad rz_rad\n"
             << "  " << prog << " -ikq x y z qw qx qy qz\n"
             << "  " << prog << " -ikq_y y qw qx qy qz\n"
             << "  " << prog << " -ikq_y_neg2 y qw qx qy qz\n"
             << "  " << prog << " q1 q2 q3 q4 q5 q6 q7\n"
-            << "Angles are in degrees. Cartesian pose is mm + rad or mm + quaternion.\n"
-            << "Quaternion order is w x y z.\n"
+            << "Joint angles and -ik RPY angles are in degrees; -ik_rad RPY angles are in radians.\n"
+            << "Cartesian positions are in mm. Quaternion order is Q1 Q2 Q3 Q4 = w x y z.\n"
+            << "-ik_y keeps the current FK x, z, and orientation; only target y is replaced.\n"
             << "Add --verbose for full debug output.\n";
 }
 }  // namespace
@@ -1040,7 +1044,14 @@ int main(int argc, char ** argv)
     }
   }
 
-  if (argc == 8) {
+  const std::string first_token = argc > 1 ? argv[1] : "";
+  const bool first_token_is_mode =
+    first_token == "-fk_joint" || first_token == "-ik" || first_token == "-ik_rad" ||
+    first_token == "-ikq" || first_token == "-ik_y" || first_token == "-ikq_y" ||
+    first_token == "-ikq_y_neg2" ||
+    first_token == "-v" || first_token == "--verbose";
+
+  if (argc == 8 && !first_token_is_mode) {
     Vector7d q_deg = Vector7d::Zero();
     Vector7d q_rad = Vector7d::Zero();
     for (int i = 0; i < 7; ++i) {
@@ -1080,7 +1091,7 @@ int main(int argc, char ** argv)
       continue;
     }
 
-    if (token == "-ik") {
+    if (token == "-ik" || token == "-ik_rad") {
       if (i + 6 >= argc) {
         print_usage(argv[0]);
         return 1;
@@ -1092,6 +1103,12 @@ int main(int argc, char ** argv)
       std::array<double, 6> pose_left{};
       for (int j = 0; j < 6; ++j) {
         pose_left[j] = std::stod(argv[i + 1 + j]);
+      }
+      if (token == "-ik") {
+        std::cout << "[input] -ik RPY unit: degrees; converting to radians for the solver.\n";
+        for (int j = 3; j < 6; ++j) {
+          pose_left[j] = deg_to_rad(pose_left[j]);
+        }
       }
       print_ik_block(pose_left, q_seed, block_index++, verbose);
       i += 7;
@@ -1117,6 +1134,27 @@ int main(int argc, char ** argv)
       const double qz = std::stod(argv[i + 7]);
       print_ikq_block(pos_mm, Eigen::Quaterniond(qw, qx, qy, qz), q_seed, block_index++, verbose);
       i += 8;
+      continue;
+    }
+
+    if (token == "-ik_y") {
+      if (i + 1 >= argc) {
+        print_usage(argv[0]);
+        return 1;
+      }
+      if (!have_fk_seed) {
+        std::cerr << "-ik_y requires -fk_joint first so x, z, and orientation can be copied from current FK.\n";
+        return 1;
+      }
+      const double target_y_mm = std::stod(argv[i + 1]);
+      const Eigen::Matrix4d current_tool = ::vfa7_fk_tool(last_fk_q_rad);
+      const std::array<double, 3> pos_mm = {
+        current_tool(0, 3), target_y_mm, current_tool(2, 3)};
+      const Eigen::Quaterniond quat(current_tool.block<3, 3>(0, 0));
+      std::cout << "[input] -ik_y keeps current FK x, z, and orientation; replacing only y with "
+                << target_y_mm << " mm.\n";
+      print_ikq_block(pos_mm, quat, last_fk_q_rad, block_index++, verbose);
+      i += 2;
       continue;
     }
 
@@ -1153,6 +1191,11 @@ int main(int argc, char ** argv)
         y_mm, Eigen::Quaterniond(qw, qx, qy, qz), q_seed, have_fk_seed, true,
         block_index++, verbose);
       i += 6;
+      continue;
+    }
+
+    if (token == "-v" || token == "--verbose") {
+      ++i;
       continue;
     }
 

@@ -17,6 +17,7 @@
 #include "arm_common/srv/set_circular_with_elbow.hpp"
 #include "arm_common/srv/solve_rokae_delta_ik.hpp"
 #include "bridge_common/msg/bridge_info.hpp"
+#include "control_profile_common/msg/control_profile.hpp"
 #include "share_memory/data_center.h"
 #include "vr_processing/vr_handler.h"
 
@@ -138,24 +139,20 @@ class RokaeArmDriverNode : public rclcpp::Node{
             std::shared_ptr<arm_common::srv::SwitchServo::Response> response
         );
 
-        // VLA 专用伺服服务 handler（始终走 switchServoMode_VLA，40ms 周期）
+        // VLA 专用伺服服务 handler（始终走 switchServoMode_VLA）
         void handle_arm_switch_servo_vla(
             const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
             std::shared_ptr<arm_common::srv::SwitchServo::Response> response
         );
 
-        // RL 调试专用伺服服务 handler(走 switchServoMode_RL,暂同 v4)
+        // RL 调试专用伺服服务 handler(走 switchServoMode_RL)
         void handle_arm_switch_servo_rl(
             const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
             std::shared_ptr<arm_common::srv::SwitchServo::Response> response
         );
 
-        void handle_arm_switch_servo_v2(
-            const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
-            std::shared_ptr<arm_common::srv::SwitchServo::Response> response
-        );
-
-        void handle_arm_switch_servo_v3(
+        void handle_arm_switch_servo_profile(
+            const std::string &profile,
             const std::shared_ptr<arm_common::srv::SwitchServo::Request> request,
             std::shared_ptr<arm_common::srv::SwitchServo::Response> response
         );
@@ -233,6 +230,8 @@ class RokaeArmDriverNode : public rclcpp::Node{
         bool isJointDiff(double q_base[7], double q_input[7]);
 
         rclcpp::Publisher<arm_common::msg::ArmInfo>::SharedPtr arm_info_pub_;
+        rclcpp::Publisher<control_profile_common::msg::ControlProfile>::SharedPtr
+            control_profile_pub_;
         std::shared_ptr<arm_common::msg::ArmInfo> arm_info_msg;
 
         // 新增服务：vr_control
@@ -248,6 +247,12 @@ class RokaeArmDriverNode : public rclcpp::Node{
         rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_service_;
         rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_vla_service_;
         rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_rl_service_;
+        rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_vr_joint_service_;
+        rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_vr_cart_service_;
+        rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_vla_joint_service_;
+        rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_vla_cart_service_;
+        rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_rl_joint_service_;
+        rclcpp::Service<arm_common::srv::SwitchServo>::SharedPtr switch_servo_rl_cart_service_;
         rclcpp::Service<arm_common::srv::ServoMove>::SharedPtr vr_control_service_; 
         rclcpp::Service<arm_common::srv::ClearError>::SharedPtr clear_error_service_;
         rclcpp::Service<arm_common::srv::SolveRokaeDeltaIk>::SharedPtr solve_rokae_delta_ik_service_;

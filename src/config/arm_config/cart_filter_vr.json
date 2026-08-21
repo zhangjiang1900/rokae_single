@@ -1,0 +1,13 @@
+{
+  "controller_max_tcp_linear_speed_mm_s": 7000.0,
+  "controller_max_tcp_angular_speed_deg_s": 500.0,
+  "linear_speed_ratio": 0.045,
+  "angular_speed_ratio": 0.045,
+  "acceleration_rise_time_s": 0.09,
+  "stop_acceleration_rise_time_s": 0.17,
+  "speed_smoothing_factor": 1.0,
+  "linear_time_constant_s": 0.10,
+  "angular_time_constant_s": 0.10,
+  "position_tolerance_mm": 0.10,
+  "orientation_tolerance_deg": 0.10
+}

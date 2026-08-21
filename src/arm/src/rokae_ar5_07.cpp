@@ -1,10 +1,12 @@
 #include "rokae_ar5_07.h"
 #include "path_utils.h"
+#include "wheel_config/period_config.hpp"
 
 #include "unistd.h"
 #include <any>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -16,12 +18,199 @@
 #define rad2deg(x) ((x) * 180.0 / M_PI)
 #define deg2rad(x) ((x) * M_PI / 180.0)
 
+namespace
+{
+// RL Cartesian ServoL diagnostic mode: keep evaluating and reporting the
+// public-IK joint limits, but do not hold the Cartesian stream solely because
+// the predicted target solution is outside those limits. Negative IK return
+// codes and non-finite solutions remain blocking failures.
+constexpr bool kCartesianJointPositionShadowMode = true;
+
+struct RlCartesianGuardDecision
+{
+    bool safe{false};
+    bool candidate_joint_nonfinite{false};
+    bool joint_position_shadow_allowed{false};
+    int ik_ret{std::numeric_limits<int>::min()};
+    int limit_joint{-1};
+    double limit_joint_deg{0.0};
+    double command_elbow{0.0};
+    std::string exception_message{};
+};
+
+timespec seconds_to_timespec(const double seconds)
+{
+    const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::duration<double>(seconds)).count();
+    timespec result{};
+    result.tv_sec = static_cast<time_t>(nanoseconds / 1000000000LL);
+    result.tv_nsec = static_cast<long>(nanoseconds % 1000000000LL);
+    return result;
+}
+
+double steady_now_seconds()
+{
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+rokae_arm::CartesianSe3Pose cartesian_pose_from_tf(
+    const std::array<double, 16> &transform)
+{
+    Eigen::Matrix4d matrix;
+    rokae::Utils::arrayToTransMatrix_all(transform, matrix);
+    return {
+        matrix.block<3, 1>(0, 3),
+        Eigen::Quaterniond(matrix.block<3, 3>(0, 0))};
+}
+
+std::array<double, 16> cartesian_tf_from_pose(
+    const rokae_arm::CartesianSe3Pose &pose)
+{
+    Eigen::Matrix4d matrix = Eigen::Matrix4d::Identity();
+    matrix.block<3, 3>(0, 0) =
+        rokae_arm::normalizeCanonicalQuaternion(
+            pose.orientation_wxyz).toRotationMatrix();
+    matrix.block<3, 1>(0, 3) = pose.translation_m;
+    std::array<double, 16> result{};
+    rokae::Utils::transMatrixToArray_all(matrix, result);
+    return result;
+}
+
+RlCartesianGuardDecision evaluate_rl_cartesian_guard(
+    rokae::xMateModel<7> &ik_model,
+    const std::array<double, 16> &target_tcp_tf,
+    const std::array<double, 16> &tcp_to_flange_tf,
+    const std::array<double, 7> &q_now,
+    const bool has_fresh_q,
+    const double requested_elbow,
+    const bool explicit_elbow_requested)
+{
+    RlCartesianGuardDecision result;
+    result.command_elbow = requested_elbow;
+    if (!has_fresh_q) {
+        return result;
+    }
+
+    Eigen::Matrix4d base_to_tcp_matrix;
+    Eigen::Matrix4d tcp_to_flange_matrix;
+    rokae::Utils::arrayToTransMatrix_all(
+        target_tcp_tf, base_to_tcp_matrix);
+    rokae::Utils::arrayToTransMatrix_all(
+        tcp_to_flange_tf, tcp_to_flange_matrix);
+
+    std::array<double, 16> target_flange_tf{};
+    rokae::Utils::transMatrixToArray_all(
+        base_to_tcp_matrix * tcp_to_flange_matrix,
+        target_flange_tf);
+
+    std::array<double, 7> q_candidate{};
+    try {
+        result.ik_ret = ik_model.getJointPos(
+            target_flange_tf,
+            result.command_elbow,
+            q_now,
+            q_candidate);
+        if (result.ik_ret < 0 && explicit_elbow_requested) {
+            result.command_elbow = q_now[2];
+            result.ik_ret = ik_model.getJointPos(
+                target_flange_tf,
+                result.command_elbow,
+                q_now,
+                q_candidate);
+        }
+    } catch (const std::exception &exception) {
+        result.exception_message = exception.what();
+        return result;
+    }
+
+    static const std::array<double, 7> joint_min_deg{
+        -178.0, -120.0, -178.0, -60.0, -178.0, -55.0, -55.0};
+    static const std::array<double, 7> joint_max_deg{
+        178.0, 120.0, 178.0, 145.0, 178.0, 55.0, 55.0};
+
+    result.safe = result.ik_ret >= 0;
+    if (result.safe) {
+        for (int index = 0; index < 7; ++index) {
+            if (!std::isfinite(q_candidate[index])) {
+                result.safe = false;
+                result.candidate_joint_nonfinite = true;
+                result.limit_joint = index;
+                break;
+            }
+        }
+    }
+    if (result.safe) {
+        for (int index = 0; index < 7; ++index) {
+            const double q_deg = rad2deg(q_candidate[index]);
+            if (q_deg < joint_min_deg[index] || q_deg > joint_max_deg[index]) {
+                result.limit_joint = index;
+                result.limit_joint_deg = q_deg;
+                result.joint_position_shadow_allowed =
+                    kCartesianJointPositionShadowMode;
+                result.safe = kCartesianJointPositionShadowMode;
+                break;
+            }
+        }
+    }
+    return result;
+}
+}
+
 
 
 AR5::AR5() try
     : robot_0(IP_0, HOST_IP),
       ik_model_(robot_0.model()),
       dc(Data::dataCenterClass::instance()) {
+
+    const auto period_config =
+        wheel_utils::wheel_config::PeriodConfig::LoadDefault();
+    period_config_revision_ = period_config.revision();
+    period_config_fingerprint_ = period_config.fingerprint();
+    using Profile = wheel_utils::wheel_config::PeriodConfig::Profile;
+    for (std::size_t index = 0;
+        index < wheel_utils::wheel_config::PeriodConfig::kProfileCount;
+        ++index) {
+        servo_profiles_[index] =
+            period_config.armProfile(static_cast<Profile>(index));
+    }
+    const auto &vr_timing = servo_profiles_[static_cast<std::size_t>(Profile::VrJoint)];
+    const auto &vla_timing = servo_profiles_[static_cast<std::size_t>(Profile::VlaJoint)];
+    const auto &cartesian_timing =
+        servo_profiles_[static_cast<std::size_t>(Profile::CartesianLegacy)];
+
+    servo_period_s_ = vr_timing.servo_period_s;
+    servo_lookahead_s_ = vr_timing.lookahead_s;
+    servo_gain_ = vr_timing.gain;
+    servo_period_vla_s_ = vla_timing.servo_period_s;
+    servo_lookahead_vla_s_ = vla_timing.lookahead_s;
+    servo_kp_vla_ = vla_timing.gain;
+    servo_period_rl_s_ = cartesian_timing.servo_period_s;
+    servo_lookahead_rl_s_ = cartesian_timing.lookahead_s;
+    servo_kp_rl_ = cartesian_timing.gain;
+    rl_transition_period_s_ = period_config.rlTransitionPeriodSeconds();
+    rt_rl_cart_interpolator_ =
+        rokae_arm::RlCartesianSe3Interpolator(rl_transition_period_s_);
+    const auto interpolation_toggle =
+        rokae_arm::parseRlCartesianInterpolationToggle(
+            std::getenv("ROKAE_RL_CART_SE3_INTERPOLATION"));
+    rt_rl_cart_interpolation_enabled_ = interpolation_toggle.enabled;
+    if (!interpolation_toggle.recognized) {
+        std::cerr
+            << "[AR5][WARN] invalid ROKAE_RL_CART_SE3_INTERPOLATION; "
+            << "falling back to enabled" << std::endl;
+    }
+    state_receive_period_ =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(
+                period_config.armStateReceivePeriodSeconds()));
+
+    std::cout << "[AR5] " << period_config.summary() << std::endl;
+    std::cout << "[AR5] RL Cartesian SE(3) interpolation="
+              << (rt_rl_cart_interpolation_enabled_ ? "enabled" : "disabled")
+              << " segment_s=" << rl_transition_period_s_
+              << " env=ROKAE_RL_CART_SE3_INTERPOLATION" << std::endl;
 
     std::error_code ec;
 
@@ -34,22 +223,6 @@ AR5::AR5() try
     cPose[0] = rokae::CartesianPosition();
     ePose[0] = rokae::CartesianPosition();
     mPose[0] = rokae::CartesianPosition();
-    for (auto &joint : rt_v3_last_callback_cmd_) {
-        joint.store(0.0);
-    }
-    rt_v3_last_callback_seq_.store(0);
-    for (auto &joint : rt_v4_last_callback_cmd_) {
-        joint.store(0.0);
-    }
-    rt_v4_last_callback_seq_.store(0);
-    for (auto &joint : rt_v5_last_callback_cmd_) {
-        joint.store(0.0);
-    }
-    rt_v5_last_callback_seq_.store(0);
-    for (auto &joint : rt_v6_last_callback_cmd_) {
-        joint.store(0.0);
-    }
-    rt_v6_last_callback_seq_.store(0);
     robot_0.setOperateMode(rokae::OperateMode::automatic, ec);
     if (ec) {
         throw std::runtime_error(std::string("setOperateMode failed: ") + ec.message());
@@ -88,6 +261,19 @@ AR5::AR5() try
         throw std::runtime_error(std::string("setToolset failed: ") + ec.message());
     }
     ec.clear();
+
+    // Cache E_T_F once. ServoL sends B_T_E, but xMateModel::getJointPos()
+    // accepts B_T_F. Avoid querying the Toolset from the real-time loop.
+    std::array<double, 16> reference_tf{};
+    std::array<double, 16> flange_to_tcp_tf{};
+    rokae::Utils::toolsetCalcPos(toolset, reference_tf, flange_to_tcp_tf);
+    Eigen::Matrix4d flange_to_tcp_matrix;
+    Eigen::Matrix4d tcp_to_flange_matrix;
+    rokae::Utils::arrayToTransMatrix_all(
+        flange_to_tcp_tf, flange_to_tcp_matrix);
+    tcp_to_flange_matrix = flange_to_tcp_matrix.inverse();
+    rokae::Utils::transMatrixToArray_all(
+        tcp_to_flange_matrix, rt_tcp_to_flange_tf_);
 
     const auto q_now = robot_0.jointPos(ec);
     if (ec) {
@@ -145,10 +331,6 @@ AR5::AR5() try
 
 AR5::~AR5() {
     try{
-        rt_v5_servoj_thread_stop_.store(true);
-        if (rt_v5_servoj_thread_.joinable()) {
-            rt_v5_servoj_thread_.join();
-        }
         std::error_code ec;
         robot_0.setPowerState(false, ec);
         std::cout << "Arm Logout successs !!!" << std::endl;
@@ -157,216 +339,47 @@ AR5::~AR5() {
     }
 
 }
-bool AR5::ensureServoModeByCommandFlag(bool servo_command, int robot_index, std::string & error_msg) {
-    if (robot_index != -1 && robot_index != 0) {
-        error_msg = "single-arm driver only supports robot_index -1 or 0";
-        return false;
-    }
-
-    const bool ok = switchServoMode(servo_command);
-    if (!ok) {
-        error_msg = servo_command ? "failed to enable servo mode" : "failed to disable servo mode";
-        return false;
-    }
-
-    is_servo_mode_.store(servo_command);
-    servo_mode_mask_.store(servo_command ? 1 : 0);
-    error_msg.clear();
-    return true;
-}
 
 
 void* AR5::threadFuncControl(void *arg){
     AR5 *ar5_driver = static_cast<AR5*>(arg);
-    return ar5_driver->_controlThreadFunc_v2();
-}
+    const double idle_period_s = std::min({
+        ar5_driver->servo_period_s_,
+        ar5_driver->servo_period_vla_s_,
+        ar5_driver->servo_period_rl_s_});
+    const timespec wait_dt = seconds_to_timespec(idle_period_s);
 
-
-void *AR5::_controlThreadFunc_v3()
-{
-    std::cout << "控制线程启动!!! " << std::endl;
-
-    // 设置实时优先级
-    sched_param sch;
-    sch.sched_priority = 90;
-    pthread_setschedparam(pthread_self(), SCHED_FIFO, &sch);
-
-    // CPU亲和性 - 绑定到特定CPU核心
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(0, &cpuset); // 绑定到CPU 0
-    pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
-
-    timespec next;
-    clock_gettime(CLOCK_REALTIME, &next);
-    int count = 0;
-    int status_update_count = 0;
-    //bool first = true;
-    while (is_driver_run_left)
-    {   
-        timespec cycle_start;
-        clock_gettime(CLOCK_REALTIME, &cycle_start);
-        std::error_code ec;
-        // 1. 优化状态接收 - 使用更短的超时
-        //timespec recv_timeout = cycle_start;
-        //recv_timeout.tv_nsec += 1000000; // 1ms超时
-
-        //errno_t ret_recv_0 = robot_0.edg_recv(&recv_timeout);
-       //robot_0.startReceiveRobotState(std::chrono::milliseconds(1), {RtSupportedFields::jointPos_m});
-
-        // 2. 快速获取关节状态
-        // if(first){
-        //     std::array<double, 7> jntPose_Now = robot_0.jointPos(ec);
-        //     //memcpy(dc.armOut.left_arm_joints, jntPose_Now, sizeof(jntPose_Now));
-        //     for (int i = 0; i < arm_dof; ++i) {
-        //         dc.armIn.left_arm_joints[i] = jntPose_Now[i];
-        //         cmd_joint_value_left.joints[i] = jntPose_Now[i];
-        //     }
-        //     //dc.shmArmOut.set(&dc.armOut);
-        //     dc.shmArmIn.set(&dc.armIn);
-        //     first = false;
-        // }
-        
-
-        std::array<double, 7> q_now{};
-        if (rt_state_receiving_.load()) {
-            try {
-                robot_0.updateRobotState(std::chrono::milliseconds(1));
-                if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) == 0) {
-                    for (int i = 0; i < arm_dof; ++i) {
-                        dc.armOut.left_arm_joints[i] = q_now[i];
-                    }
-                    dc.shmArmOut.set(&dc.armOut); //把机械臂当前真实值，写真共享内存。
-                }
-            } catch (const std::exception &e) {
-                static int state_error_print_count = 0;
-                if (state_error_print_count < 3 || state_error_print_count % 200 == 0) {
-                    std::cerr << "update/getStateData failed: " << e.what() << std::endl;
-                }
-                ++state_error_print_count;
-            }
+    while (ar5_driver->is_driver_run_left) {
+        if (ar5_driver->rt_switching_.load()) {
+            clock_nanosleep(CLOCK_REALTIME, 0, &wait_dt, NULL);
+            continue;
         }
 
-        
-
-        // for (int i = 0; i < 7; i++)
-        // {
-        //     joint_filter_left[i].update(actJoint[0].jVal[i]);
-        //     joint_filter_right[i].update(actJoint[1].jVal[i]);
-        // }
-        
-        // 3. 共享内存更新
-        //dc.shmArmOut.set(&dc.armOut);
-        const bool servo_ready = is_servo_mode_left && rt_joint_servo_started_ && rtCon_;
-        const bool v3_active = servo_ready && rt_use_control_loop_v3_;
-
-        // 4. 大幅降低状态更新频率（每50个周期更新一次）
-        // status_update_count++;
-        // if (status_update_count >= 50)
-        // {
-        //     // 使用非阻塞方式快速检查状态
-        //     robot_0.get_robot_status(&arm_status_left);
-        //     robot_1.get_robot_status(&arm_status_right);
-        //     is_motor_run_left = arm_status_left.enabled;
-        //     is_motor_run_right = arm_status_right.enabled;
-        //     status_update_count = 0;
-        // }
-
-        // 5. 伺服模式控制
-        if (v3_active){
-            // 指令获取
-            //dc.shmArmIn.get(&dc.armIn);
-            dc.shmArmIn.get(&dc.armIn, true);
-
-            // 快速拷贝指令(double赋值给jval)
-            //memcpy(cmd_joint_value_left.joints, dc.armIn.left_arm_joints, sizeof(dc.armIn.left_arm_joints));
-            if (cmd_joint_value_left.joints.size() != static_cast<size_t>(arm_dof)) {
-                cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-            }
-
-            std::copy_n(dc.armIn.left_arm_joints, arm_dof, cmd_joint_value_left.joints.begin());
-
-            //memcpy(cmd_joint_value_right.joints, dc.armIn.right_arm_joints, sizeof(dc.armIn.right_arm_joints));
-            
-            // for (int i = 0; i < 7; i++)
-            // {
-            //     cmd_joint_value_left.jVal[i] = joint_filter_left[i].get();
-            //     cmd_joint_value_right.jVal[i] = joint_filter_right[i].get();
-            // }
-
-            // 发送伺服指令
-            //rtCon_->sendCommand(cmd_joint_value);
-            // try {
-            //     rtCon_->sendCommand(cmd_joint_value_left);
-            // } catch (const std::exception &e) {
-            //     std::cerr << "[v4] sendCommand failed: " << e.what() << std::endl;
-            // }
-
-            //rtCon_->sendCommand(cmd_joint_value_left);
-
+        if (ar5_driver->rt_cartesian_servo_active_) {
+            ar5_driver->_controlThreadFunc_Cas();
+            continue;
         }
 
-        // 6. 自适应周期控制
-        timespec cycle_end;
-        clock_gettime(CLOCK_REALTIME, &cycle_end);
-        timespec elapsed = timespec_sub(cycle_end, cycle_start);
-
-        // 如果频繁超时，自动延长周期
-        static int overtime_count = 0;
-        static timespec current_dt = {0, 8000000}; // 初始8ms
-
-        // if (elapsed.tv_sec > 0 || elapsed.tv_nsec > current_dt.tv_nsec)
-        // {
-        //     overtime_count++;
-        //     if (overtime_count > 10)
-        //     {                                                                           // 连续10次超时，延长周期
-        //         current_dt.tv_nsec = std::min(current_dt.tv_nsec + 1000000, 20000000L); // 最大20ms
-        //         std::cout << "自适应调整控制周期至: " << current_dt.tv_nsec / 1000000.0 << "ms" << std::endl;
-        //         overtime_count = 0;
-        //     }
-        // }
-        // else
-        // {
-        //     overtime_count = 0;
-        // }
-
-        timespec sleep_time = timespec_sub(current_dt, elapsed);
-
-        std::ostringstream cmd_oss;
-        cmd_oss << "[";
-        for (int i = 0; i < arm_dof; ++i) {
-            if (i > 0) {
-                cmd_oss << ", ";
-            }
-            cmd_oss << std::fixed << std::setprecision(3) << cmd_joint_value_left.joints[i];
-        }
-        cmd_oss << "]";
-
-        const double elapsed_ms =
-            static_cast<double>(elapsed.tv_sec) * 1000.0 +
-            static_cast<double>(elapsed.tv_nsec) / 1000000.0;
-
-        std::cout << "##########" << std::endl;
-        std::cout << "cmd_joint_value_left=" << cmd_oss.str() << std::endl;
-        std::cout << "elapsed_ms=" << std::fixed << std::setprecision(3) << elapsed_ms << std::endl;
-
-        if (sleep_time.tv_sec >= 0 && sleep_time.tv_nsec >= 0)
-        {
-            clock_nanosleep(CLOCK_REALTIME, 0, &sleep_time, NULL);
+        if (ar5_driver->rt_vla_servo_active_) {
+            ar5_driver->_controlThreadFunc_VLA();
+            continue;
         }
 
-        count++;
+        if (ar5_driver->rt_joint_servo_active_) {
+            ar5_driver->_controlThreadFunc_joint();
+            continue;
+        }
+
+        clock_nanosleep(CLOCK_REALTIME, 0, &wait_dt, NULL);
     }
 
-    std::cerr << "Control thread quit!!!!" << std::endl;
     return nullptr;
 }
 
 
-
-void *AR5::_controlThreadFunc_v2()
+void *AR5::_controlThreadFunc_joint()
 {
-    std::cout << "控制线程启动!!! " << std::endl;
+    std::cout << "控制线程启动!!! [joint ServoJ]" << std::endl;
 
     // 设置实时优先级
     sched_param sch;
@@ -381,17 +394,17 @@ void *AR5::_controlThreadFunc_v2()
 
     timespec next;
     clock_gettime(CLOCK_REALTIME, &next);
-    int count = 0;
-    int status_update_count = 0;
-    bool first = true;
+    const timespec control_period = seconds_to_timespec(servo_period_s_);
     while (is_driver_run_left)
     {   
         timespec cycle_start;
         clock_gettime(CLOCK_REALTIME, &cycle_start);
         if (rt_switching_.load()) {
-            static timespec current_dt_switch = {0, 8000000}; // 100ms
-            clock_nanosleep(CLOCK_REALTIME, 0, &current_dt_switch, NULL);
+            clock_nanosleep(CLOCK_REALTIME, 0, &control_period, NULL);
             continue;
+        }
+        if (rt_cartesian_servo_active_ || rt_vla_servo_active_ || !rt_joint_servo_active_) {
+            return nullptr;
         }
         std::error_code ec;
         // 1. 优化状态接收 - 使用更短的超时
@@ -416,15 +429,32 @@ void *AR5::_controlThreadFunc_v2()
         
 
         std::array<double, 7> q_now{};
+        std::array<double, 16> tcp_tf{};
         if (rt_state_receiving_.load()) {
             try {
                 robot_0.updateRobotState(std::chrono::milliseconds(1));
+                bool arm_out_updated = false;
                 if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) == 0) {
                     for (int i = 0; i < arm_dof; ++i) {
                         dc.armOut.left_arm_joints[i] = q_now[i];
                     }
+                }
+
+                if (robot_0.getStateData(rokae::RtSupportedFields::tcpPose_m, tcp_tf) == 0) {
+                    std::array<double, 6> tcp_posture{};
+                    rokae::Utils::transArrayToPosture(tcp_tf, tcp_posture);
+                    dc.armOut.left_arm_cart[0] = tcp_posture[0]*1000;
+                    dc.armOut.left_arm_cart[1] = tcp_posture[1]*1000;
+                    dc.armOut.left_arm_cart[2] = tcp_posture[2]*1000;
+                    dc.armOut.left_arm_cart[3] = rad2deg(tcp_posture[3]); //Rx
+                    dc.armOut.left_arm_cart[4] = rad2deg(tcp_posture[4]); //Ry
+                    dc.armOut.left_arm_cart[5] = rad2deg(tcp_posture[5]); //Rz
+                    arm_out_updated = true;
+                }
+                if(arm_out_updated){
                     dc.shmArmOut.set(&dc.armOut);
                 }
+
             } catch (const std::exception &e) {
                 static int state_error_print_count = 0;
                 if (state_error_print_count < 3 || state_error_print_count % 200 == 0) {
@@ -444,10 +474,8 @@ void *AR5::_controlThreadFunc_v2()
         
         // 3. 共享内存更新
         //dc.shmArmOut.set(&dc.armOut);
-        const bool servo_ready = is_servo_mode_left && rt_joint_servo_started_ && rtCon_;
-        const bool v4_active = servo_ready && rt_use_control_loop_v4_;
-        const bool v7_active = servo_ready && rt_use_control_loop_v7_ &&
-                               rt_control_loop_v7_started_ && static_cast<bool>(follow_position_v3_);
+        const bool joint_active = is_servo_mode_left && rt_servo_started_ &&
+                                  rt_joint_servo_active_ && rtCon_;
 
         // 4. 大幅降低状态更新频率（每50个周期更新一次）
         // status_update_count++;
@@ -462,7 +490,7 @@ void *AR5::_controlThreadFunc_v2()
         // }
 
         // 5. 伺服模式控制
-        if (v4_active)
+        if (joint_active)
         {
             // 指令获取
             //dc.shmArmIn.get(&dc.armIn);
@@ -489,32 +517,10 @@ void *AR5::_controlThreadFunc_v2()
             try {
                 rtCon_->sendCommand(cmd_joint_value_left);
             } catch (const std::exception &e) {
-                std::cerr << "[v4] sendCommand failed: " << e.what() << std::endl;
+                std::cerr << "[joint ServoJ] sendCommand failed: " << e.what() << std::endl;
             }
 
             //rtCon_->sendCommand(cmd_joint_value_left);
-
-        } else if (v7_active) {
-            dc.shmArmIn.get(&dc.armIn, true);
-
-            if (cmd_joint_value_left.joints.size() != static_cast<size_t>(arm_dof)) {
-                cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-            }
-
-            std::array<double, 7> target{};
-            for (int i = 0; i < arm_dof; ++i) {
-                target[i] = dc.armIn.left_arm_joints[i];
-                cmd_joint_value_left.joints[i] = target[i];
-                rt_v4_last_callback_cmd_[i].store(target[i]);
-            }
-
-            try {
-                std::lock_guard<std::mutex> lock(mtx);
-                follow_position_v3_->update(target);
-                rt_v4_last_callback_seq_.fetch_add(1);
-            } catch (const std::exception &e) {
-                std::cerr << "[v7] FollowPosition.update failed: " << e.what() << std::endl;
-            }
         }
 
         // 6. 自适应周期控制
@@ -522,15 +528,7 @@ void *AR5::_controlThreadFunc_v2()
         clock_gettime(CLOCK_REALTIME, &cycle_end);
         timespec elapsed = timespec_sub(cycle_end, cycle_start);
 
-        // 如果频繁超时，自动延长周期
-        static int overtime_count = 0;
-        // 下发周期跟随当前生效的伺服周期：默认 8ms(v4/VR 不变)，VLA 模式为 servo_period_vla_s_(40ms)。
-        const double active_period_s = rt_active_servo_period_s_.load();
-        timespec current_dt;
-        current_dt.tv_sec = static_cast<time_t>(active_period_s);
-        current_dt.tv_nsec = static_cast<long>((active_period_s - static_cast<double>(current_dt.tv_sec)) * 1e9);
-
-        // if (elapsed.tv_sec > 0 || elapsed.tv_nsec > current_dt.tv_nsec)
+        // if (elapsed.tv_sec > 0 || elapsed.tv_nsec > control_period.tv_nsec)
         // {
         //     overtime_count++;
         //     if (overtime_count > 10)
@@ -545,23 +543,22 @@ void *AR5::_controlThreadFunc_v2()
         //     overtime_count = 0;
         // }
 
-        timespec sleep_time = timespec_sub(current_dt, elapsed);
+        timespec sleep_time = timespec_sub(control_period, elapsed);
 
         if (sleep_time.tv_sec >= 0 && sleep_time.tv_nsec >= 0)
         {
             clock_nanosleep(CLOCK_REALTIME, 0, &sleep_time, NULL);
         }
 
-        count++;
     }
 
     std::cerr << "Control thread quit!!!!" << std::endl;
     return nullptr;
 }
 
-void *AR5::_controlThreadFunc_v4()
+void *AR5::_controlThreadFunc_VLA()
 {
-    std::cout << "控制线程启动!!! [v4 follow_position]" << std::endl;
+    std::cout << "控制线程启动!!! [VLA joint ServoJ]" << std::endl;
 
     sched_param sch;
     sch.sched_priority = 90;
@@ -572,11 +569,18 @@ void *AR5::_controlThreadFunc_v4()
     CPU_SET(0, &cpuset);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 
-    int count = 0;
+    const timespec control_period = seconds_to_timespec(servo_period_vla_s_);
     while (is_driver_run_left)
     {
         timespec cycle_start;
         clock_gettime(CLOCK_REALTIME, &cycle_start);
+        if (rt_switching_.load()) {
+            clock_nanosleep(CLOCK_REALTIME, 0, &control_period, NULL);
+            continue;
+        }
+        if (rt_cartesian_servo_active_ || rt_joint_servo_active_ || !rt_vla_servo_active_) {
+            return nullptr;
+        }
 
         std::array<double, 7> q_now{};
         if (rt_state_receiving_.load()) {
@@ -591,17 +595,16 @@ void *AR5::_controlThreadFunc_v4()
             } catch (const std::exception &e) {
                 static int state_error_print_count = 0;
                 if (state_error_print_count < 3 || state_error_print_count % 200 == 0) {
-                    std::cerr << "[v7] update/getStateData failed: " << e.what() << std::endl;
+                    std::cerr << "update/getStateData failed: " << e.what() << std::endl;
                 }
                 ++state_error_print_count;
             }
         }
 
-        const bool servo_ready = is_servo_mode_left && rt_joint_servo_started_ && rtCon_;
-        const bool v7_active = servo_ready && rt_use_control_loop_v7_ &&
-                               rt_control_loop_v7_started_ && static_cast<bool>(follow_position_v3_);
+        const bool vla_active = is_servo_mode_left && rt_servo_started_ &&
+                                rt_vla_servo_active_ && rtCon_;
 
-        if (v7_active)
+        if (vla_active)
         {
             dc.shmArmIn.get(&dc.armIn, true);
 
@@ -609,23 +612,12 @@ void *AR5::_controlThreadFunc_v4()
                 cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
             }
 
-            std::array<double, 7> target{};
-            for (int i = 0; i < arm_dof; ++i) {
-                target[i] = dc.armIn.left_arm_joints[i];
-                cmd_joint_value_left.joints[i] = target[i];
-                rt_v4_last_callback_cmd_[i].store(target[i]);
-            }
+            std::copy_n(dc.armIn.left_arm_joints, arm_dof, cmd_joint_value_left.joints.begin());
 
             try {
-                std::lock_guard<std::mutex> lock(mtx);
-                follow_position_v3_->update(target);
-                rt_v4_last_callback_seq_.fetch_add(1);
+                rtCon_->sendCommand(cmd_joint_value_left);
             } catch (const std::exception &e) {
-                static int follow_error_print_count = 0;
-                if (follow_error_print_count < 3 || follow_error_print_count % 200 == 0) {
-                    std::cerr << "[v7] FollowPosition.update failed: " << e.what() << std::endl;
-                }
-                ++follow_error_print_count;
+                std::cerr << "[VLA joint ServoJ] sendCommand failed: " << e.what() << std::endl;
             }
         }
 
@@ -633,27 +625,23 @@ void *AR5::_controlThreadFunc_v4()
         clock_gettime(CLOCK_REALTIME, &cycle_end);
         timespec elapsed = timespec_sub(cycle_end, cycle_start);
 
-        static timespec current_dt = {0, 20000000};
-        timespec sleep_time = timespec_sub(current_dt, elapsed);
+        timespec sleep_time = timespec_sub(control_period, elapsed);
 
         if (sleep_time.tv_sec >= 0 && sleep_time.tv_nsec >= 0)
         {
             clock_nanosleep(CLOCK_REALTIME, 0, &sleep_time, NULL);
         }
-
-        count++;
     }
 
-    std::cerr << "Control thread quit!!!! [v4 follow_position]" << std::endl;
+    std::cerr << "Control thread quit!!!!" << std::endl;
     return nullptr;
 }
 
+void *AR5::_controlThreadFunc_Cas()
+{
+    std::cout << "控制线程启动!!! [RL Cartesian ServoL]" << std::endl;
 
-
-void* AR5::_controlThreadFunc() {
-    std::cout << "控制线程启动!!!" << std::endl;
-
-    sched_param sch{};
+    sched_param sch;
     sch.sched_priority = 90;
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sch);
 
@@ -662,593 +650,285 @@ void* AR5::_controlThreadFunc() {
     CPU_SET(0, &cpuset);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 
-    constexpr long kDefaultCycleNs = 8000000L; //8ms
-    constexpr int kDebugEveryCycles = 10;
-    timespec current_dt = {0, kDefaultCycleNs};
-    uint64_t tick = 0;
-
-    const std::string debug_log_path = wheel_utils::rokae_path("logs/arm_rt_debug_latest.txt");
-    std::ofstream debug_log(debug_log_path,
-                            std::ios::out | std::ios::trunc);
-    if (debug_log.is_open()) {
-        debug_log << "# arm rt debug started" << std::endl;
-    } else {
-        std::cerr << "failed to open " << debug_log_path << std::endl;
-    }
-
-    auto format_joint_deg = [&](const double *q) {
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(3) << "[";
-        for (int i = 0; i < arm_dof; ++i) {
-            oss << rad2deg(q[i]);
-            if (i + 1 != arm_dof) {
-                oss << ", ";
-            }
-        }
-        oss << "]";
-        return oss.str();
-    };
-
-    auto format_joint_deg_array = [&](const std::array<double, 7> &q) {
-        return format_joint_deg(q.data());
-    };
-
-    auto load_v3_callback_cmd = [&]() {
-        std::array<double, 7> q{};
-        for (int i = 0; i < arm_dof; ++i) {
-            q[i] = rt_v3_last_callback_cmd_[i].load();
-        }
-        return q;
-    };
-    auto load_v4_callback_cmd = [&]() {
-        std::array<double, 7> q{};
-        for (int i = 0; i < arm_dof; ++i) {
-            q[i] = rt_v4_last_callback_cmd_[i].load();
-        }
-        return q;
-    };
-    auto load_v5_callback_cmd = [&]() {
-        std::array<double, 7> q{};
-        for (int i = 0; i < arm_dof; ++i) {
-            q[i] = rt_v5_last_callback_cmd_[i].load();
-        }
-        return q;
-    };
-    auto load_v6_callback_cmd = [&]() {
-        std::array<double, 7> q{};
-        for (int i = 0; i < arm_dof; ++i) {
-            q[i] = rt_v6_last_callback_cmd_[i].load();
-        }
-        return q;
-    };
-
-    auto now_string = [&]() {
-        const auto now = std::chrono::system_clock::now();
-        const auto t = std::chrono::system_clock::to_time_t(now);
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            now.time_since_epoch()) %
-                        1000;
-        std::tm tm_now{};
-        localtime_r(&t, &tm_now);
-        std::ostringstream oss;
-        oss << std::put_time(&tm_now, "%F %T")
-            << "." << std::setw(3) << std::setfill('0') << ms.count();
-        return oss.str();
-    };
-
-    auto power_state_to_string = [](rokae::PowerState st) {
-        switch (st) {
-            case rokae::PowerState::on:
-                return std::string("on");
-            case rokae::PowerState::off:
-                return std::string("off");
-            case rokae::PowerState::estop:
-                return std::string("estop");
-            case rokae::PowerState::gstop:
-                return std::string("gstop");
-            case rokae::PowerState::unknown:
-            default:
-                return std::string("unknown");
-        }
-    };
-
-    auto operation_state_to_string = [](rokae::OperationState st) {
-        switch (st) {
-            case rokae::OperationState::idle:
-                return std::string("idle");
-            case rokae::OperationState::jog:
-                return std::string("jog");
-            case rokae::OperationState::rtControlling:
-                return std::string("rtControlling");
-            case rokae::OperationState::drag:
-                return std::string("drag");
-            case rokae::OperationState::rlProgram:
-                return std::string("rlProgram");
-            case rokae::OperationState::demo:
-                return std::string("demo");
-            case rokae::OperationState::dynamicIdentify:
-                return std::string("dynamicIdentify");
-            case rokae::OperationState::frictionIdentify:
-                return std::string("frictionIdentify");
-            case rokae::OperationState::loadIdentify:
-                return std::string("loadIdentify");
-            case rokae::OperationState::moving:
-                return std::string("moving");
-            case rokae::OperationState::jogging:
-                return std::string("jogging");
-            case rokae::OperationState::unknown:
-            default:
-                return std::string("unknown");
-        }
-    };
-
-    struct RuntimeSnapshot {
-        rokae::PowerState power_state = rokae::PowerState::unknown;
-        rokae::OperationState operation_state = rokae::OperationState::unknown;
-        std::string power_text = "not_queried";
-        std::string operation_text = "not_queried";
-        int controller_error_id = 0;
-        std::string controller_error_timestamp;
-        std::string controller_error_content;
-        std::string controller_error_repair;
-        std::string controller_error_text = "not_queried";
-    };
-
-    auto query_runtime_snapshot = [&]() {
-        RuntimeSnapshot snapshot;
-
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-
-            std::error_code power_ec;
-            snapshot.power_state = robot_0.powerState(power_ec);
-            if (power_ec) {
-                snapshot.power_text = "query_failed:" + power_ec.message();
-            } else {
-                snapshot.power_text = power_state_to_string(snapshot.power_state);
-            }
-
-            std::error_code op_ec;
-            snapshot.operation_state = robot_0.operationState(op_ec);
-            if (op_ec) {
-                snapshot.operation_text = "query_failed:" + op_ec.message();
-            } else {
-                snapshot.operation_text = operation_state_to_string(snapshot.operation_state);
-            }
-
-            std::error_code log_ec;
-            auto logs = robot_0.queryControllerLog(1, {rokae::LogInfo::error}, log_ec);
-            if (log_ec) {
-                snapshot.controller_error_text = "query_failed:" + log_ec.message();
-            } else if (logs.empty()) {
-                snapshot.controller_error_text = "none";
-            } else {
-                const auto &latest = logs.front();
-                snapshot.controller_error_id = latest.id;
-                snapshot.controller_error_timestamp = latest.timestamp;
-                snapshot.controller_error_content = latest.content;
-                snapshot.controller_error_repair = latest.repair;
-
-                std::ostringstream oss;
-                oss << "id=" << latest.id
-                    << " ts=" << latest.timestamp
-                    << " content=" << latest.content;
-                if (!latest.repair.empty()) {
-                    oss << " repair=" << latest.repair;
-                }
-                snapshot.controller_error_text = oss.str();
-            }
-        }
-
-        return snapshot;
-    };
-
-    auto read_joint_state = [&](std::array<double, 7> &q_now) -> bool {
-        std::lock_guard<std::mutex> lock(mtx);
-        try {
-            if (rt_joint_servo_started_) {
-                robot_0.updateRobotState(std::chrono::milliseconds(1));
-                if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) == 0) {
-                    return true;
-                }
-            }
-        } catch (const std::exception &e) {
-            std::cerr << "updateRobotState/getStateData failed: " << e.what() << std::endl;
-        }
-
-        std::error_code ec;
-        const auto q = robot_0.jointPos(ec);
-        if (ec) {
-            std::cerr << "jointPos failed: " << ec.message() << std::endl;
-            return false;
-        }
-
-        std::copy_n(q.begin(), arm_dof, q_now.begin());
-        return true;
-    };
-
-    auto copy_joint_state = [&](const std::array<double, 7> &q_now) {
-        for (int i = 0; i < arm_dof; ++i) {
-            actJoint[0].joints[i] = q_now[i];
-            dc.armOut.left_arm_joints[i] = q_now[i];
-        }
-        std::memset(dc.armOut.right_arm_joints, 0, sizeof(dc.armOut.right_arm_joints));
-        std::memset(dc.armOut.left_arm_cart, 0, sizeof(dc.armOut.left_arm_cart));
-        std::memset(dc.armOut.right_arm_cart, 0, sizeof(dc.armOut.right_arm_cart));
-        dc.shmArmOut.set(&dc.armOut);
-    };
-
-    uint64_t state_read_fail_count = 0;
-    uint64_t send_fail_count = 0;
-    bool last_servo_ready = false;
-    bool last_got_state = true;
-    bool have_last_snapshot = false;
-    RuntimeSnapshot last_snapshot;
-    std::string last_move_exec_text = "init";
-
-    while (is_driver_run_left) {
-        timespec cycle_start{};
+    const timespec control_period = seconds_to_timespec(servo_period_rl_s_);
+    while (is_driver_run_left)
+    {
+        timespec cycle_start;
         clock_gettime(CLOCK_REALTIME, &cycle_start);
-
         if (rt_switching_.load()) {
-            clock_nanosleep(CLOCK_REALTIME, 0, &current_dt, nullptr);
-            ++tick;
+            clock_nanosleep(CLOCK_REALTIME, 0, &control_period, NULL);
             continue;
         }
+        if (!rt_cartesian_servo_active_ || rt_joint_servo_active_ || rt_vla_servo_active_) {
+            return nullptr;
+        }
 
-        const bool servo_ready = is_servo_mode_left && rt_joint_servo_started_ && rtCon_;
-        const bool v5_active = servo_ready && rt_use_control_loop_v5_;
-        const bool v6_active = servo_ready && rt_use_control_loop_v6_;
+        std::array<double, 16> tcp_tf{};
         std::array<double, 7> q_now{};
-        bool got_state = false;
-        if (v5_active) {
-            got_state = read_joint_state(q_now);
-        } else if (v6_active) {
-            Data::armStruct arm_out_snapshot{};
-            dc.shmArmOut.get(&arm_out_snapshot, true);
-            for (int i = 0; i < arm_dof; ++i) {
-                q_now[i] = arm_out_snapshot.left_arm_joints[i];
-            }
-            got_state = true;
-        } else {
-            got_state = read_joint_state(q_now);
-        }
-        if (got_state) {
-            if (!v6_active) {
-                copy_joint_state(q_now);
-            }
-            if (!servo_ready) {
-                if (cmd_joint_value_left.joints.size() != static_cast<size_t>(arm_dof)) {
-                    cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-                }
-                for (int i = 0; i < arm_dof; ++i) {
-                    cmd_joint_value_left.joints[i] = q_now[i];
-                }
-            }
-        }
-
-        Data::armStruct arm_in{};
-        rokae::JointPosition cmd(arm_dof, 0.0);
-        bool sent_cmd = false;
-        std::string send_err;
-
-        // if (servo_ready && !rt_use_control_loop_v3_ && !rt_use_control_loop_v4_) {
-        //     dc.shmArmIn.get(&arm_in, true);
-        //     for (int i = 0; i < arm_dof; ++i) {
-        //         cmd.joints[i] = arm_in.left_arm_joints[i];
-        //     }
-
-        //     try {
-        //         std::lock_guard<std::mutex> lock(mtx);
-        //         rtCon_->sendCommand(cmd);
-        //         cmd_joint_value_left = cmd;
-        //         sent_cmd = true;
-        //     } catch (const std::exception &e) {
-        //         send_err = e.what();
-        //         std::cerr << "sendCommand(JointPosition) failed in control thread: "
-        //                   << send_err << std::endl;
-        //     }
-        // } 
-        
-        if (servo_ready && !rt_use_control_loop_v3_ && !rt_use_control_loop_v4_ &&
-            !rt_use_control_loop_v5_ && !rt_use_control_loop_v6_) {
-            static bool test_pose_inited = false;
-            static std::array<double, 7> test_base{};
-            static std::array<double, 7> test_pose_a{};
-            static std::array<double, 7> test_pose_b{};
-            static std::array<double, 7> test_pose_c{};
-            static int test_segment = 0;
-            static uint64_t test_segment_start_tick = 0;
-
-            constexpr uint64_t kHoldTicks = 100;  // 当前周期是20ms，这里约2秒
-
-            if (!test_pose_inited && got_state) {
-                for (int i = 0; i < arm_dof; ++i) {
-                    test_base[i] = q_now[i];
-                    test_pose_a[i] = q_now[i];
-                    test_pose_b[i] = q_now[i];
-                    test_pose_c[i] = q_now[i];
-                }
-
-                // 只给 J2/J4 很小的测试增量，避免任何“目标过大”的干扰
-                test_pose_b[1] += deg2rad(0.5);
-                test_pose_b[3] += deg2rad(0.5);
-
-                test_pose_c[1] -= deg2rad(0.5);
-                test_pose_c[3] -= deg2rad(0.5);
-
-                test_segment = 0;
-                test_segment_start_tick = tick;
-                test_pose_inited = true;
-
-                std::cerr << "[V1 internal test] base_deg=" << format_joint_deg_array(test_base)
-                          << " pose_b_deg=" << format_joint_deg_array(test_pose_b)
-                          << " pose_c_deg=" << format_joint_deg_array(test_pose_c)
-                          << std::endl;
-            }
-
-            if (test_pose_inited) {
-                if (tick - test_segment_start_tick >= kHoldTicks) {
-                    test_segment = (test_segment + 1) % 3;
-                    test_segment_start_tick = tick;
-                    std::cerr << "[V1 internal test] switch segment=" << test_segment
-                              << " tick=" << tick << std::endl;
-                }
-
-                const std::array<double, 7>* target_ptr = &test_pose_a;
-                if (test_segment == 1) {
-                    target_ptr = &test_pose_b;
-                } else if (test_segment == 2) {
-                    target_ptr = &test_pose_c;
-                }
-
-                for (int i = 0; i < arm_dof; ++i) {
-                    cmd.joints[i] = (*target_ptr)[i];
-                }
-            } else if (got_state) {
-                for (int i = 0; i < arm_dof; ++i) {
-                    cmd.joints[i] = q_now[i];
-                }
-            } else {
-                for (int i = 0; i < arm_dof; ++i) {
-                    cmd.joints[i] = cmd_joint_value_left.joints[i];
-                }
-            }
-
+        bool has_fresh_q = false;
+        if (rt_state_receiving_.load()) {
             try {
-                std::lock_guard<std::mutex> lock(mtx);
-                rtCon_->sendCommand(cmd);
-                cmd_joint_value_left = cmd;
-                sent_cmd = true;
-            } catch (const std::exception &e) {
-                send_err = e.what();
-                std::cerr << "sendCommand(JointPosition) failed in control thread: "
-                          << send_err << std::endl;
-            }
-        }
-        else {
-            if (rt_use_control_loop_v6_) {
-                for (int i = 0; i < arm_dof; ++i) {
-                    arm_in.left_arm_joints[i] = rt_v6_last_callback_cmd_[i].load();
+                robot_0.updateRobotState(std::chrono::milliseconds(1));
+                bool arm_out_updated = false;
+                if (robot_0.getStateData(rokae::RtSupportedFields::tcpPose_m, tcp_tf) == 0) {
+                    std::array<double, 6> tcp_posture{};
+                    rokae::Utils::transArrayToPosture(tcp_tf, tcp_posture);
+                    dc.armOut.left_arm_cart[0] = tcp_posture[0]*1000;
+                    dc.armOut.left_arm_cart[1] = tcp_posture[1]*1000;
+                    dc.armOut.left_arm_cart[2] = tcp_posture[2]*1000;
+                    dc.armOut.left_arm_cart[3] = rad2deg(tcp_posture[3]);
+                    dc.armOut.left_arm_cart[4] = rad2deg(tcp_posture[4]);
+                    dc.armOut.left_arm_cart[5] = rad2deg(tcp_posture[5]);
+                    arm_out_updated = true;
                 }
-            } else {
-                dc.shmArmIn.get(&arm_in, true);
-            }
-            if (got_state) {
-                for (int i = 0; i < arm_dof; ++i) {
-                    cmd.joints[i] = q_now[i];
-                }
-            } else if (cmd_joint_value_left.joints.size() == static_cast<size_t>(arm_dof)) {
-                for (int i = 0; i < arm_dof; ++i) {
-                    cmd.joints[i] = cmd_joint_value_left.joints[i];
-                }
-            }
-        }
 
-        if (got_state) {
-            state_read_fail_count = 0;
-        } else {
-            ++state_read_fail_count;
-        }
-        if (send_err.empty()) {
-            send_fail_count = 0;
-        } else {
-            ++send_fail_count;
-        }
-
-        std::array<double, 7> target_now{};
-        for (int i = 0; i < arm_dof; ++i) {
-            target_now[i] = arm_in.left_arm_joints[i];
-        }
-        const auto v3_callback_cmd_now = load_v3_callback_cmd();
-        const uint64_t v3_callback_seq_now = rt_v3_last_callback_seq_.load();
-        const auto v4_callback_cmd_now = load_v4_callback_cmd();
-        const uint64_t v4_callback_seq_now = rt_v4_last_callback_seq_.load();
-        const auto v5_callback_cmd_now = load_v5_callback_cmd();
-        const uint64_t v5_callback_seq_now = rt_v5_last_callback_seq_.load();
-        const auto v6_callback_cmd_now = load_v6_callback_cmd();
-        const uint64_t v6_callback_seq_now = rt_v6_last_callback_seq_.load();
-
-        double max_target_actual_diff_deg = 0.0;
-        if (got_state) {
-            for (int i = 0; i < arm_dof; ++i) {
-                max_target_actual_diff_deg = std::max(
-                    max_target_actual_diff_deg,
-                    std::abs(rad2deg(target_now[i] - q_now[i])));
-            }
-        }
-
-        std::string move_exec_text = last_move_exec_text;
-        const bool should_query_move_exec =
-            servo_ready &&
-            ((tick % kDebugEveryCycles) == 0 || !got_state || !send_err.empty());
-        if (should_query_move_exec) {
-            std::error_code event_ec;
-            auto info = robot_0.queryEventInfo(rokae::Event::moveExecution, event_ec);
-            if (event_ec) {
-                move_exec_text = "query_failed:" + event_ec.message();
-            } else if (info.count(rokae::EventInfoKey::MoveExecution::Error)) {
-                try {
-                    const auto rt_ec = std::any_cast<std::error_code>(
-                        info.at(rokae::EventInfoKey::MoveExecution::Error));
-                    move_exec_text =
-                        std::to_string(rt_ec.value()) + ":" + rt_ec.message();
-                    const auto remark_it =
-                        info.find(rokae::EventInfoKey::MoveExecution::Remark);
-                    if (remark_it != info.end()) {
-                        const auto remark = std::any_cast<std::string>(remark_it->second);
-                        if (!remark.empty()) {
-                            move_exec_text += " remark=" + remark;
-                        }
+                // Cas-only readback for the System Jacobian guard.  These
+                // measured joints use existing armOut fields and are never
+                // copied into a ServoJ command by this Cartesian thread.
+                if (robot_0.getStateData(
+                        rokae::RtSupportedFields::jointPos_m,
+                        q_now) == 0) {
+                    has_fresh_q = true;
+                    for (int i = 0; i < arm_dof; ++i) {
+                        has_fresh_q = has_fresh_q && std::isfinite(q_now[i]);
                     }
-                } catch (const std::exception &e) {
-                    move_exec_text = std::string("parse_failed:") + e.what();
+                    if (has_fresh_q) {
+                        for (int i = 0; i < arm_dof; ++i) {
+                            dc.armOut.left_arm_joints[i] = q_now[i];
+                        }
+                        arm_out_updated = true;
+                    }
+                }
+                if (arm_out_updated) {
+                    dc.shmArmOut.set(&dc.armOut);
+                }
+            } catch (const std::exception &e) {
+                static int state_error_print_count = 0;
+                if (state_error_print_count < 3 || state_error_print_count % 200 == 0) {
+                    std::cerr << "update/getStateData failed: " << e.what() << std::endl;
+                }
+                ++state_error_print_count;
+            }
+        }
+
+        const bool cartesian_active = is_servo_mode_left && rt_servo_started_ &&
+                                      rt_cartesian_servo_active_ && rtCon_;
+
+        if (cartesian_active) {
+            dc.shmArmIn.get(&dc.armIn, true);
+
+            std::array<double, 6> target_posture{};
+            bool target_valid = true;
+            for (int i = 0; i < 6; ++i) {
+                const double value = dc.armIn.left_arm_cart[i]; //这里是mm，从VR来的 cmd 值
+                target_posture[i] = value;
+                target_valid = target_valid && std::isfinite(value);
+            }
+
+            if (target_valid) {
+                target_posture[0] = target_posture[0] / 1000.0;
+                target_posture[1] = target_posture[1] / 1000.0;
+                target_posture[2] = target_posture[2] / 1000.0;
+                target_posture[3] = deg2rad(target_posture[3]);
+                target_posture[4] = deg2rad(target_posture[4]);
+                target_posture[5] = deg2rad(target_posture[5]);
+
+                std::array<double, 16> desired_endpoint_tf{};
+                rokae::Utils::postureToTransArray(
+                    target_posture, desired_endpoint_tf);
+
+                double requested_elbow = has_fresh_q ? q_now[2] : 0.0;
+                const bool home_elbow_requested =
+                    has_fresh_q &&
+                    dc.armIn.elbow_left_enabled &&
+                    std::isfinite(dc.armIn.elbow_left);
+                if (home_elbow_requested) {
+                    requested_elbow = dc.armIn.elbow_left;
+                }
+
+                auto report_guard = [this, has_fresh_q](
+                    const RlCartesianGuardDecision &decision,
+                    const char *stage) {
+                    if (decision.safe) {
+                        if (decision.joint_position_shadow_allowed) {
+                            ++rt_rl_cart_shadow_allow_count_;
+                            if (rt_rl_cart_shadow_allow_count_ <= 3 ||
+                                rt_rl_cart_shadow_allow_count_ % 200 == 0) {
+                                std::cerr
+                                    << "[RL Cartesian][JointGuard] SHADOW_ALLOW "
+                                    << stage << ": J"
+                                    << (decision.limit_joint + 1) << "="
+                                    << decision.limit_joint_deg
+                                    << " deg outside configured range" << std::endl;
+                            }
+                        }
+                        return;
+                    }
+                    ++rt_rl_cart_ik_reject_count_;
+                    if (rt_rl_cart_ik_reject_count_ <= 3 ||
+                        rt_rl_cart_ik_reject_count_ % 200 == 0) {
+                        std::cerr << "[RL Cartesian][JointGuard] rejected "
+                                  << stage << ": ";
+                        if (!decision.exception_message.empty()) {
+                            std::cerr << "getJointPos failed: "
+                                      << decision.exception_message;
+                        } else if (!has_fresh_q) {
+                            std::cerr << "no fresh jointPos_m";
+                        } else if (decision.candidate_joint_nonfinite) {
+                            std::cerr << "non-finite IK result at J"
+                                      << (decision.limit_joint + 1);
+                        } else if (decision.ik_ret < 0) {
+                            std::cerr << "getJointPos ret=" << decision.ik_ret;
+                        } else {
+                            std::cerr << "J" << (decision.limit_joint + 1)
+                                      << "=" << decision.limit_joint_deg
+                                      << " deg outside configured range";
+                        }
+                        std::cerr << std::endl;
+                    }
+                };
+
+                const double interpolation_now_s = steady_now_seconds();
+                std::array<double, 16> command_tf = desired_endpoint_tf;
+                double interpolation_alpha = 1.0;
+                bool retargeted = false;
+
+                if (rt_rl_cart_interpolation_enabled_) {
+                    if (!rt_rl_cart_interpolator_.initialized() &&
+                        rt_has_last_safe_cart_) {
+                        rt_rl_cart_interpolator_.reset(
+                            cartesian_pose_from_tf(rt_last_safe_cart_tf_),
+                            interpolation_now_s);
+                    }
+
+                    if (rt_rl_cart_interpolator_.initialized()) {
+                        const auto desired_endpoint =
+                            cartesian_pose_from_tf(desired_endpoint_tf);
+                        if (!rt_rl_cart_interpolator_.targetMatches(
+                                desired_endpoint)) {
+                            const auto endpoint_guard =
+                                evaluate_rl_cartesian_guard(
+                                    ik_model_,
+                                    desired_endpoint_tf,
+                                    rt_tcp_to_flange_tf_,
+                                    q_now,
+                                    has_fresh_q,
+                                    requested_elbow,
+                                    home_elbow_requested);
+                            report_guard(endpoint_guard, "endpoint");
+                            if (endpoint_guard.safe) {
+                                retargeted = rt_rl_cart_interpolator_.setTarget(
+                                    desired_endpoint, interpolation_now_s);
+                            }
+                        }
+                        const auto interpolated =
+                            rt_rl_cart_interpolator_.sample(
+                                interpolation_now_s);
+                        command_tf = cartesian_tf_from_pose(interpolated.pose);
+                        interpolation_alpha = interpolated.alpha;
+                    }
+                }
+
+                const auto command_guard = evaluate_rl_cartesian_guard(
+                    ik_model_,
+                    command_tf,
+                    rt_tcp_to_flange_tf_,
+                    q_now,
+                    has_fresh_q,
+                    requested_elbow,
+                    home_elbow_requested);
+                report_guard(command_guard, "interpolated_command");
+                if (command_guard.safe) {
+                    rt_last_safe_cart_tf_ = command_tf;
+                    rt_last_safe_cart_elbow_ = command_guard.command_elbow;
+                    rt_has_last_safe_cart_ = true;
+                }
+
+                // Keep ServoL packets continuous. A rejected endpoint or
+                // intermediate pose holds the last accepted Cartesian command.
+                if (rt_has_last_safe_cart_) {
+                    rokae::CartesianPosition cmd_cart;
+                    cmd_cart.pos = rt_last_safe_cart_tf_;
+                    cmd_cart.hasElbow = true;
+                    cmd_cart.elbow = rt_last_safe_cart_elbow_;
+                    try {
+                        rtCon_->sendCommand(cmd_cart);
+                        ++rt_rl_cart_send_count_;
+                    } catch (const std::exception &e) {
+                        std::cerr << "[RL Cartesian] sendCommand failed: "
+                                  << e.what() << std::endl;
+                    }
+                }
+
+                if (retargeted) {
+                    ++rt_rl_cart_retarget_count_;
+                }
+                const bool log_se3_status =
+                    (retargeted &&
+                     (rt_rl_cart_retarget_count_ <= 3 ||
+                      rt_rl_cart_retarget_count_ % 10 == 0)) ||
+                    (rt_rl_cart_send_count_ > 0 &&
+                     rt_rl_cart_send_count_ % 50 == 0);
+                if (log_se3_status) {
+                    const auto desired_pose =
+                        cartesian_pose_from_tf(desired_endpoint_tf);
+                    const auto sent_pose =
+                        cartesian_pose_from_tf(rt_last_safe_cart_tf_);
+                    std::cout
+                        << "[RL Cartesian][SE3] enabled="
+                        << rt_rl_cart_interpolation_enabled_
+                        << " generation="
+                        << rt_rl_cart_interpolator_.generation()
+                        << " retargeted=" << retargeted
+                        << " alpha=" << interpolation_alpha
+                        << " endpoint_mm=["
+                        << desired_pose.translation_m.x() * 1000.0 << ","
+                        << desired_pose.translation_m.y() * 1000.0 << ","
+                        << desired_pose.translation_m.z() * 1000.0 << "]"
+                        << " sent_mm=["
+                        << sent_pose.translation_m.x() * 1000.0 << ","
+                        << sent_pose.translation_m.y() * 1000.0 << ","
+                        << sent_pose.translation_m.z() * 1000.0 << "]"
+                        << " feedback_mm=["
+                        << dc.armOut.left_arm_cart[0] << ","
+                        << dc.armOut.left_arm_cart[1] << ","
+                        << dc.armOut.left_arm_cart[2] << "]"
+                        << " sends=" << rt_rl_cart_send_count_
+                        << " ik_rejects=" << rt_rl_cart_ik_reject_count_
+                        << " overruns=" << rt_rl_cart_cycle_overrun_count_
+                        << std::endl;
                 }
             } else {
-                move_exec_text = "no_error_field";
-            }
-        } else if (!servo_ready) {
-            move_exec_text = "not_queried";
-        }
-
-        bool edge_event = false;
-        std::ostringstream edge_reason;
-        auto append_reason = [&](const std::string &reason) {
-            if (!edge_event) {
-                edge_event = true;
-                edge_reason << reason;
-            } else {
-                edge_reason << "|" << reason;
-            }
-        };
-
-        if (servo_ready != last_servo_ready) {
-            append_reason(servo_ready ? "servo_ready_on" : "servo_ready_off");
-        }
-        if (got_state != last_got_state) {
-            append_reason(got_state ? "state_read_recovered" : "state_read_lost");
-        }
-        if (!got_state && (state_read_fail_count == 1 || state_read_fail_count % 20 == 0)) {
-            append_reason("state_read_fail_x" + std::to_string(state_read_fail_count));
-        }
-        if (!send_err.empty() && (send_fail_count == 1 || send_fail_count % 20 == 0)) {
-            append_reason("send_fail_x" + std::to_string(send_fail_count));
-        }
-        if (servo_ready && move_exec_text != last_move_exec_text) {
-            append_reason("moveExecution_changed");
-        }
-
-        if (debug_log.is_open() && (tick % kDebugEveryCycles == 0)) {
-            debug_log << "[" << now_string() << "] tick=" << tick
-                      << " servo_ready=" << (servo_ready ? 1 : 0)
-                      << " got_state=" << (got_state ? 1 : 0)
-                      << " sent_cmd=" << (sent_cmd ? 1 : 0)
-                      << " state_read_fail_count=" << state_read_fail_count
-                      << " send_fail_count=" << send_fail_count
-                      << " max_target_actual_diff_deg=" << std::fixed << std::setprecision(4)
-                      << max_target_actual_diff_deg << "\n";
-            debug_log << "    shm_target_deg=" << format_joint_deg_array(target_now) << "\n";
-            debug_log << "    sent_cmd_deg=" << format_joint_deg(cmd.joints.data()) << "\n";
-            debug_log << "    v3_callback_cmd_deg=" << format_joint_deg_array(v3_callback_cmd_now)
-                      << " seq=" << v3_callback_seq_now << "\n";
-            debug_log << "    v4_callback_cmd_deg=" << format_joint_deg_array(v4_callback_cmd_now)
-                      << " seq=" << v4_callback_seq_now << "\n";
-            debug_log << "    v5_callback_cmd_deg=" << format_joint_deg_array(v5_callback_cmd_now)
-                      << " seq=" << v5_callback_seq_now << "\n";
-            debug_log << "    v6_callback_cmd_deg=" << format_joint_deg_array(v6_callback_cmd_now)
-                      << " seq=" << v6_callback_seq_now << "\n";
-            if (got_state) {
-                debug_log << "    actual_deg=" << format_joint_deg_array(q_now) << "\n";
-            } else {
-                debug_log << "    actual_deg=[state_read_failed]" << "\n";
-            }
-            debug_log << "    moveExecution=" << move_exec_text << "\n";
-            if (!send_err.empty()) {
-                debug_log << "    send_error=" << send_err << "\n";
-            }
-            debug_log.flush();
-        }
-
-        RuntimeSnapshot snapshot;
-        bool snapshot_valid = false;
-        if (edge_event) {
-            snapshot = query_runtime_snapshot();
-            snapshot_valid = true;
-
-            if (!have_last_snapshot ||
-                snapshot.power_text != last_snapshot.power_text) {
-                append_reason("power=" + snapshot.power_text);
-            }
-            if (!have_last_snapshot ||
-                snapshot.operation_text != last_snapshot.operation_text) {
-                append_reason("operation=" + snapshot.operation_text);
-            }
-            if (!have_last_snapshot ||
-                snapshot.controller_error_id != last_snapshot.controller_error_id ||
-                snapshot.controller_error_timestamp != last_snapshot.controller_error_timestamp ||
-                snapshot.controller_error_content != last_snapshot.controller_error_content) {
-                append_reason("controller_error_changed");
-            }
-
-            if (debug_log.is_open()) {
-                debug_log << "[FAIL_EDGE] [" << now_string() << "] tick=" << tick
-                          << " reason=" << edge_reason.str()
-                          << " servo_ready=" << (servo_ready ? 1 : 0)
-                          << " got_state=" << (got_state ? 1 : 0)
-                          << " sent_cmd=" << (sent_cmd ? 1 : 0)
-                          << " state_read_fail_count=" << state_read_fail_count
-                          << " send_fail_count=" << send_fail_count
-                          << " max_target_actual_diff_deg=" << std::fixed << std::setprecision(4)
-                          << max_target_actual_diff_deg << "\n";
-                debug_log << "    shm_target_deg=" << format_joint_deg_array(target_now) << "\n";
-                debug_log << "    sent_cmd_deg=" << format_joint_deg(cmd.joints.data()) << "\n";
-                debug_log << "    v3_callback_cmd_deg=" << format_joint_deg_array(v3_callback_cmd_now)
-                          << " seq=" << v3_callback_seq_now << "\n";
-                debug_log << "    v4_callback_cmd_deg=" << format_joint_deg_array(v4_callback_cmd_now)
-                          << " seq=" << v4_callback_seq_now << "\n";
-                debug_log << "    v5_callback_cmd_deg=" << format_joint_deg_array(v5_callback_cmd_now)
-                          << " seq=" << v5_callback_seq_now << "\n";
-                debug_log << "    v6_callback_cmd_deg=" << format_joint_deg_array(v6_callback_cmd_now)
-                          << " seq=" << v6_callback_seq_now << "\n";
-                if (got_state) {
-                    debug_log << "    actual_deg=" << format_joint_deg_array(q_now) << "\n";
-                } else {
-                    debug_log << "    actual_deg=[state_read_failed]" << "\n";
-                }
-                debug_log << "    moveExecution=" << move_exec_text << "\n";
-                debug_log << "    powerState=" << snapshot.power_text << "\n";
-                debug_log << "    operationState=" << snapshot.operation_text << "\n";
-                debug_log << "    controllerError=" << snapshot.controller_error_text << "\n";
-                if (!send_err.empty()) {
-                    debug_log << "    send_error=" << send_err << "\n";
-                }
-                debug_log.flush();
+                std::cerr << "[RL Cartesian] skipped non-finite left_arm_cart command" << std::endl;
             }
         }
 
-        if (snapshot_valid) {
-            last_snapshot = snapshot;
-            have_last_snapshot = true;
-        }
-        last_servo_ready = servo_ready;
-        last_got_state = got_state;
-        last_move_exec_text = move_exec_text;
-
-        timespec cycle_end{};
+        timespec cycle_end;
         clock_gettime(CLOCK_REALTIME, &cycle_end);
         timespec elapsed = timespec_sub(cycle_end, cycle_start);
 
-        timespec sleep_time = timespec_sub(current_dt, elapsed);
-        if (sleep_time.tv_sec >= 0 && sleep_time.tv_nsec >= 0) {
-            clock_nanosleep(CLOCK_REALTIME, 0, &sleep_time, nullptr);
+        const double elapsed_s =
+            static_cast<double>(elapsed.tv_sec) +
+            static_cast<double>(elapsed.tv_nsec) * 1e-9;
+        if (elapsed_s > servo_period_rl_s_) {
+            ++rt_rl_cart_cycle_overrun_count_;
+            if (rt_rl_cart_cycle_overrun_count_ <= 3 ||
+                rt_rl_cart_cycle_overrun_count_ % 100 == 0) {
+                std::cerr << "[RL Cartesian][SE3] cycle overrun elapsed_ms="
+                          << elapsed_s * 1000.0
+                          << " period_ms=" << servo_period_rl_s_ * 1000.0
+                          << " count=" << rt_rl_cart_cycle_overrun_count_
+                          << std::endl;
+            }
         }
 
-        ++tick;
-    }
+        timespec sleep_time = timespec_sub(control_period, elapsed);
 
-    if (debug_log.is_open()) {
-        debug_log << "# arm rt debug stopped" << std::endl;
-        debug_log.close();
+        if (sleep_time.tv_sec >= 0 && sleep_time.tv_nsec >= 0)
+        {
+            clock_nanosleep(CLOCK_REALTIME, 0, &sleep_time, NULL);
+        }
+
     }
 
     std::cerr << "Control thread quit!!!!" << std::endl;
@@ -1513,499 +1193,108 @@ bool AR5::setSpeed(const std::vector<float> &vel_cart,
 }
 
 
-bool AR5::switchServoMode(bool mode) {
-    std::error_code ec;
-
-    try {
-        rt_switching_.store(true);
-        auto clear_switching = [&]() {
-            rt_switching_.store(false);
-        };
-        auto clear_v3_trace = [this]() {
-            rt_v3_last_callback_seq_.store(0);
-            for (auto &joint : rt_v3_last_callback_cmd_) {
-                joint.store(0.0);
-            }
-        };
-        auto clear_v4_trace = [this]() {
-            rt_v4_last_callback_seq_.store(0);
-            for (auto &joint : rt_v4_last_callback_cmd_) {
-                joint.store(0.0);
-            }
-        };
-
-        if (mode) {
-            if (!clearError()) {
-                clear_switching();
-                return false;
-            }
-
-            // 修改：再次 enable:true 时不要复用旧 RT 会话，先停干净再重建，避免残留状态导致 32006。
-            if (rtCon_ || rt_joint_servo_started_ || is_servo_mode_left) {
-                is_servo_mode_left = false;
-                is_servo_mode_.store(false);
-                servo_mode_mask_.store(0);
-                mode_ret = 1;
-                // rt_use_control_loop_v2_ = false;
-                // rt_control_loop_v2_started_ = false;
-                // rt_use_follow_position_v3_ = false;
-                rt_use_control_loop_v3_ = false;
-                rt_control_loop_v3_started_ = false;
-                rt_use_control_loop_v4_ = false;
-                rt_control_loop_v4_started_ = false;
-                rt_v2_callback_seen_.store(false);
-                rt_v2_callback_count_.store(0);
-                rt_v3_update_count_.store(0);
-                rt_v4_update_count_.store(0);
-                clear_v3_trace();
-                clear_v4_trace();
-
-                try {
-                    if (follow_position_v3_) {
-                        follow_position_v3_->stop();
-                    }
-                } catch (...) {
-                }
-                follow_position_v3_.reset();
-                follow_model_v3_.reset();
-
-                if (rtCon_) {
-                    try { rtCon_->stopLoop(); } catch (...) {}
-                    try { rtCon_->stopMove(); } catch (...) {}
-                }
-                try {
-                    robot_0.stopReceiveRobotState();
-                } catch (...) {
-                }
-                rtCon_.reset();
-                rt_joint_servo_started_ = false;
-                rt_use_control_loop_fallback_ = false;
-
-                ec.clear();
-                robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
-                ec.clear();
-            }
-
-            // 修改：重新进入伺服前先把内部状态复位，失败时状态仍保持为非伺服
-            is_servo_mode_left = false;
-            rt_joint_servo_started_ = false;
-            rt_use_control_loop_fallback_ = false;
-            // rt_use_control_loop_v2_ = false;
-            // rt_control_loop_v2_started_ = false;
-            // rt_use_follow_position_v3_ = false;
-            rt_use_control_loop_v3_ = false;
-            rt_control_loop_v3_started_ = false;
-            rt_use_control_loop_v4_ = false;
-            rt_control_loop_v4_started_ = false;
-            rt_v2_callback_seen_.store(false);
-            rt_v2_callback_count_.store(0);
-            rt_v3_update_count_.store(0);
-            rt_v4_update_count_.store(0);
-            clear_v3_trace();
-            clear_v4_trace();
-            is_servo_mode_.store(false);
-            servo_mode_mask_.store(0);
-            mode_ret = 1;
-            rtCon_.reset();
-            follow_position_v3_.reset();
-            follow_model_v3_.reset();
-
-            std::cout << "[switchServoMode] stage=setOperateMode(automatic)" << std::endl;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                robot_0.setOperateMode(rokae::OperateMode::automatic, ec);
-            }
-            if (ec) {
-                std::cerr << "setOperateMode failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            // 对齐 smoke / 官方 servoj_demo：先切 RtCommand，再上电。
-            std::cout << "[switchServoMode] stage=setMotionControlMode(RtCommand)" << std::endl;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                robot_0.setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
-            }
-            if (ec) {
-                std::cerr << "setMotionControlMode(RtCommand) failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode] stage=setPowerState(true)" << std::endl;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                robot_0.setPowerState(true, ec);
-            }
-            if (ec) {
-                std::cerr << "setPowerState failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            robot_0.setRtNetworkTolerance(50, ec);
-            if (ec) {
-                std::cerr << "setRtNetworkTolerance failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode] stage=getRtMotionController" << std::endl;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                rtCon_ = robot_0.getRtMotionController().lock();
-            }
-            if (!rtCon_) {
-                std::cerr << "getRtMotionController failed" << std::endl;
-                clear_switching();
-                return false;
-            }
-
-            try {
-                std::lock_guard<std::mutex> lock(mtx);
-                robot_0.stopReceiveRobotState();
-            } catch (...) {
-            }
-
-            std::cout << "[switchServoMode] stage=startReceiveRobotState(1ms,jointPos_m)" << std::endl;
-            try {
-                std::lock_guard<std::mutex> lock(mtx);
-                robot_0.startReceiveRobotState(
-                    std::chrono::milliseconds(1),
-                    {rokae::RtSupportedFields::jointPos_m});
-            } catch (const std::exception &e) {
-                std::cerr << "startReceiveRobotState failed: " << e.what() << std::endl;
-                clear_switching();
-                return false;
-            }
-
-            std::array<double, 7> q_now{};
-            try {
-                std::lock_guard<std::mutex> lock(mtx);
-                while (robot_0.updateRobotState(std::chrono::steady_clock::duration::zero())) {
-                }
-                robot_0.updateRobotState(std::chrono::milliseconds(1));
-            } catch (const std::exception &e) {
-                std::cerr << "updateRobotState before servo start failed: " << e.what() << std::endl;
-            }
-
-            // 修改：servo 第一帧必须从当前实际关节起步，不能留成全 0，否则会触发 32006 跳变拒绝。
-            int state_ret = -1;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                state_ret = robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now);
-            }
-            if (state_ret != 0) {
-                std::array<double, 7> q{};
-                {
-                    std::lock_guard<std::mutex> lock(mtx);
-                    q = robot_0.jointPos(ec);
-                }
-                if (ec) {
-                    std::cerr << "jointPos failed before servo start: " << ec.message() << std::endl;
-                    clear_switching();
-                    return false;
-                }
-                std::copy_n(q.begin(), arm_dof, q_now.begin());
-            }
-
-            cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-            for (int i = 0; i < arm_dof; ++i) {
-                cmd_joint_value_left.joints[i] = q_now[i];
-            }
-
-            rt_use_control_loop_fallback_ = false;
-            std::cout << "[switchServoMode] stage=setServoJoint T="
-                      << servo_period_s_ << " lookahead=" << servo_lookahead_s_
-                      << " kp=" << servo_kp_ << std::endl;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                rtCon_->setServoJoint(servo_period_s_, servo_lookahead_s_, servo_kp_, ec);
-            }
-            if (ec) {
-                std::cerr << "setServoJoint failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-
-            std::cout << "[switchServoMode] stage=startMove(jointPosition)" << std::endl;
-            try {
-                std::lock_guard<std::mutex> lock(mtx);
-                rtCon_->startMove(rokae::RtControllerMode::jointPosition);
-            } catch (const std::exception &e) {
-                std::cerr << "startMove(jointPosition) failed: " << e.what() << std::endl;
-                try { rtCon_->stopServoJoint(); } catch (...) {}
-                clear_switching();
-                return false;
-            }
-
-            // 按官方 servoj_demo 风格，startMove 后立刻发送当前关节命令进行 prime。
-            // 否则第一拍命令完全依赖控制线程调度，容易在 enable 后出现 RT 流未真正接上的空窗。
-            try {
-                const auto servo_period = std::chrono::duration<double>(servo_period_s_);
-                auto next_prime_tick = std::chrono::steady_clock::now();
-                for (int i = 0; i < 3; ++i) {
-                    {
-                        std::lock_guard<std::mutex> lock(mtx);
-                        rtCon_->sendCommand(cmd_joint_value_left);
-                    }
-                    next_prime_tick += std::chrono::duration_cast<std::chrono::steady_clock::duration>(servo_period);
-                    //std::this_thread::sleep_until(next_prime_tick);
-                }
-            } catch (const std::exception &e) {
-                std::cerr << "initial sendCommand(JointPosition) prime failed: "
-                          << e.what() << std::endl;
-                try { rtCon_->stopMove(); } catch (...) {}
-                try { rtCon_->stopServoJoint(); } catch (...) {}
-                clear_switching();
-                return false;
-            }
-
-            // 切入 servo 前同步当前实际关节到 shmArmIn，避免第一帧读到旧值。
-            Data::armStruct arm_cmd{};
-            for (int i = 0; i < arm_dof; ++i) {
-                arm_cmd.left_arm_joints[i] = q_now[i];
-            }
-            std::memset(arm_cmd.right_arm_joints, 0, sizeof(arm_cmd.right_arm_joints));
-            std::memset(arm_cmd.left_arm_cart, 0, sizeof(arm_cmd.left_arm_cart));
-            std::memset(arm_cmd.right_arm_cart, 0, sizeof(arm_cmd.right_arm_cart));
-            dc.shmArmIn.set(&arm_cmd);
-
-            is_servo_mode_left = true;
-            is_servo_mode_.store(true);
-            servo_mode_mask_.store(1);
-            rt_joint_servo_started_ = true;
-            mode_ret = 2;
-
-            clear_switching();
-            std::cout << "servo mode enabled" << std::endl;
-            return true;
-        }
-
-        is_servo_mode_left = false;
-        is_servo_mode_.store(false);
-        servo_mode_mask_.store(0);
-        rt_use_control_loop_fallback_ = false;
-        // rt_use_control_loop_v2_ = false;
-        // rt_control_loop_v2_started_ = false;
-        // rt_use_follow_position_v3_ = false;
-        rt_use_control_loop_v3_ = false;
-        rt_control_loop_v3_started_ = false;
-        rt_use_control_loop_v4_ = false;
-        rt_control_loop_v4_started_ = false;
-        rt_v2_callback_seen_.store(false);
-        rt_v2_callback_count_.store(0);
-        rt_v3_update_count_.store(0);
-        rt_v4_update_count_.store(0);
-        clear_v3_trace();
-        clear_v4_trace();
-
-        try {
-            if (follow_position_v3_) {
-                follow_position_v3_->stop();
-            }
-        } catch (...) {
-        }
-        follow_position_v3_.reset();
-        follow_model_v3_.reset();
-
-        if (rtCon_) {
-            try { rtCon_->stopLoop(); } catch (...) {}
-            try { rtCon_->stopMove(); } catch (...) {}
-            try { rtCon_->stopServoJoint(); } catch (...) {}
-        }
-
-
-        rt_joint_servo_started_ = false;
-
-        try {
-            robot_0.stopReceiveRobotState();
-        } catch (...) {
-        }
-
-        rtCon_.reset();
-
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
-        }
-        if (ec) {
-            std::cerr << "setMotionControlMode(NrtCommand) failed: " << ec.message() << std::endl;
-            clear_switching();
-            return false;
-        }
-
-        mode_ret = 1;
-        clear_switching();
-        std::cout << "servo mode disabled" << std::endl;
-        return true;
-
-    } catch (const std::exception &e) {
-        rt_switching_.store(false);
-        std::cerr << "switchServoMode exception: " << e.what() << std::endl;
-        return false;
-    }
+void AR5::selectVrJointProfile(const PeriodProfile profile) {
+    const auto &timing = servo_profiles_.at(static_cast<std::size_t>(profile));
+    servo_period_s_ = timing.servo_period_s;
+    servo_lookahead_s_ = timing.lookahead_s;
+    servo_gain_ = timing.gain;
+    std::lock_guard<std::mutex> lock(control_profile_mtx_);
+    active_servo_profile_ =
+        wheel_utils::wheel_config::PeriodConfig::profileName(profile);
+    active_servo_period_s_ = timing.servo_period_s;
 }
 
-bool AR5::switchServoMode_v3(bool mode) {
-    std::error_code ec;
-    //v3 controlloop
-    try {
-        if (mode) {
-
-            robot_0.setRtNetworkTolerance(50, ec);
-            if (ec) {
-                std::cerr << "setRtNetworkTolerance failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v3] stage=setOperateMode(automatic)" << std::endl;
-            robot_0.setOperateMode(rokae::OperateMode::automatic, ec);
-            if (ec) {
-                std::cerr << "setOperateMode failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v3] stage=setMotionControlMode(RtCommand)" << std::endl;
-            robot_0.setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
-            if (ec) {
-                std::cerr << "setMotionControlMode(RtCommand) failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v3] stage=setPowerState(true)" << std::endl;
-            robot_0.setPowerState(true, ec);
-            if (ec) {
-                std::cerr << "setPowerState failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-             std::cout << "[switchServoMode_v3] stage=getRtMotionController" << std::endl;
-            rtCon_ = robot_0.getRtMotionController().lock();
-            if (!rtCon_) {
-                std::cerr << "getRtMotionController failed" << std::endl;
-                return false;
-            }
-            
-            robot_0.startReceiveRobotState(std::chrono::milliseconds(1), {rokae::RtSupportedFields::jointPos_m});
-            rt_state_receiving_.store(true);
-
-           
-
-            std::array<double, 7> q_now{};
-            if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) != 0) {
-                q_now = robot_0.jointPos(ec);
-            }
-
-            cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-            //第一帧同步
-            Data::armStruct arm_sync{};
-            for (int i = 0; i < arm_dof; ++i) {
-                cmd_joint_value_left.joints[i] = q_now[i];
-
-                arm_sync.left_arm_joints[i] = q_now[i];
-                arm_sync.right_arm_joints[i] = 0.0;
-
-                dc.armOut.left_arm_joints[i] = q_now[i];
-                dc.armOut.right_arm_joints[i] = 0.0;
-            }
-
-            std::memset(arm_sync.left_arm_cart, 0, sizeof(arm_sync.left_arm_cart));
-            std::memset(arm_sync.right_arm_cart, 0, sizeof(arm_sync.right_arm_cart));
-            std::memset(dc.armOut.left_arm_cart, 0, sizeof(dc.armOut.left_arm_cart));
-            std::memset(dc.armOut.right_arm_cart, 0, sizeof(dc.armOut.right_arm_cart));
-
-            dc.armIn = arm_sync;
-            dc.shmArmIn.set(&dc.armIn);
-            dc.shmArmOut.set(&dc.armOut);
-
-            for (int i = 0; i < arm_dof; ++i) {
-                cmd_joint_value_left.joints[i] = q_now[i];
-            }
-            //jntPos = robot.jointPos(ec);
-
-            // 运行至拖拽位
-            // std::array<double, 7> q_drag_xm3 = {
-            //     deg2rad(11.934), deg2rad(11.825), deg2rad(3.724),
-            //     deg2rad(30.610), deg2rad(-0.251), deg2rad(11.078),
-            //     deg2rad(0.000)
-            // };
-
-            // rtCon_->MoveJ(0.3, robot_0.jointPos(ec), q_drag_xm3);
-            // sleep(2);
-
-
-            // 定义回调函数
-            std::function<rokae::JointPosition()> callback = [&](){
-                rokae::JointPosition cmd = {{
-                                        cmd_joint_value_left.joints[0], 
-                                        cmd_joint_value_left.joints[1],
-                                        cmd_joint_value_left.joints[2],
-                                        cmd_joint_value_left.joints[3], 
-                                        cmd_joint_value_left.joints[4],
-                                        cmd_joint_value_left.joints[5],
-                                        cmd_joint_value_left.joints[6]}};
-
-                //   if(time > 60) {
-                //     std::cout << "60over" <<std::endl;
-                //     cmd.setFinished(); // 60秒后结束
-                //   }
-                return cmd;
-            };
-            // 设置回调函数
-            rtCon_->setControlLoop(callback);
-
-
-            std::cout << "[switchServoMode_v3] stage=startMove(jointPosition)" << std::endl;
-            rtCon_->startMove(rokae::RtControllerMode::jointPosition);
-            is_servo_mode_left = true;
-            is_servo_mode_.store(true);
-           
-            rt_joint_servo_started_ = true;
-            rt_use_control_loop_v3_ = true;
-
-            std::cout << "servo mode enabled (v3 joint_s_line)" << std::endl;
-
-            // 阻塞loop，开始运动
-            rtCon_->startLoop(true);
-            std::cout << "控制结束" << std::endl;
-
-            return true;
-        }
-
-        is_servo_mode_left = false;
-        is_servo_mode_.store(false);
-        servo_mode_mask_.store(0);
-        rt_joint_servo_started_ = false;
-        rt_use_control_loop_v3_ = false;
-        if (rtCon_) {
-            try { rtCon_->stopMove(); } catch (...) {}
-        }
-        try {
-            robot_0.stopReceiveRobotState();
-            rt_state_receiving_.store(false);
-        } catch (...) {
-            rt_state_receiving_.store(false);
-        }
-        rtCon_.reset();
-        robot_0.setMotionControlMode(rokae::MotionControlMode::Idle, ec);
-        std::cout << "servo mode disabled (v3 joint_s_line)" << std::endl;
-        return true;
-    } catch (const std::exception &e) {
-        std::cerr << "switchServoMode_v3 exception: " << e.what() << std::endl;
-        return false;
-    }
+void AR5::selectDirectJointProfile(const PeriodProfile profile) {
+    const auto &timing = servo_profiles_.at(static_cast<std::size_t>(profile));
+    servo_period_vla_s_ = timing.servo_period_s;
+    servo_lookahead_vla_s_ = timing.lookahead_s;
+    servo_kp_vla_ = timing.gain;
+    std::lock_guard<std::mutex> lock(control_profile_mtx_);
+    active_servo_profile_ =
+        wheel_utils::wheel_config::PeriodConfig::profileName(profile);
+    active_servo_period_s_ = timing.servo_period_s;
 }
 
+void AR5::selectCartesianProfile(const PeriodProfile profile) {
+    const auto &timing = servo_profiles_.at(static_cast<std::size_t>(profile));
+    servo_period_rl_s_ = timing.servo_period_s;
+    servo_lookahead_rl_s_ = timing.lookahead_s;
+    servo_kp_rl_ = timing.gain;
+    std::lock_guard<std::mutex> lock(control_profile_mtx_);
+    active_servo_profile_ =
+        wheel_utils::wheel_config::PeriodConfig::profileName(profile);
+    active_servo_period_s_ = timing.servo_period_s;
+}
 
-bool AR5::switchServoMode_v4(bool mode) {
+AR5::ServoProfileStatus AR5::getControlProfileStatus() const {
+    std::lock_guard<std::mutex> lock(control_profile_mtx_);
+    return ServoProfileStatus{
+        active_servo_profile_,
+        active_servo_period_s_,
+        is_servo_mode_.load(),
+        mode_ret.load(),
+        period_config_revision_,
+        period_config_fingerprint_};
+}
+
+bool AR5::switchServoMode_vr(const bool mode) {
+    return switchServoModeVrJoint(mode);
+}
+
+bool AR5::switchServoMode_VLA(const bool mode) {
+    return switchServoModeVlaJoint(mode);
+}
+
+bool AR5::switchServoMode_RL(const bool mode) {
+    if (mode) {
+        selectCartesianProfile(PeriodProfile::CartesianLegacy);
+    }
+    return switchServoModeCartesianImpl(mode);
+}
+
+bool AR5::switchServoModeVrJoint(const bool mode) {
+    if (mode) {
+        selectVrJointProfile(PeriodProfile::VrJoint);
+    }
+    return switchServoModeVrJointImpl(mode);
+}
+
+bool AR5::switchServoModeVrCart(const bool mode) {
+    if (mode) {
+        selectCartesianProfile(PeriodProfile::VrCart);
+    }
+    return switchServoModeCartesianImpl(mode);
+}
+
+bool AR5::switchServoModeVlaJoint(const bool mode) {
+    if (mode) {
+        selectDirectJointProfile(PeriodProfile::VlaJoint);
+    }
+    return switchServoModeDirectJointImpl(mode);
+}
+
+bool AR5::switchServoModeVlaCart(const bool mode) {
+    if (mode) {
+        selectCartesianProfile(PeriodProfile::VlaCart);
+    }
+    return switchServoModeCartesianImpl(mode);
+}
+
+bool AR5::switchServoModeRlJoint(const bool mode) {
+    if (mode) {
+        selectDirectJointProfile(PeriodProfile::RlJoint);
+    }
+    return switchServoModeDirectJointImpl(mode);
+}
+
+bool AR5::switchServoModeRlCart(const bool mode) {
+    if (mode) {
+        selectCartesianProfile(PeriodProfile::RlCart);
+    }
+    return switchServoModeCartesianImpl(mode);
+}
+
+bool AR5::switchServoModeVrJointImpl(bool mode) {
     std::error_code ec;
     //v2 control
     try {
@@ -2018,7 +1307,7 @@ bool AR5::switchServoMode_v4(bool mode) {
             }
             ec.clear();
 
-            std::cout << "[switchServoMode_v4] stage=setOperateMode(automatic)" << std::endl;
+            std::cout << "[switchServoMode_vr] stage=setOperateMode(automatic)" << std::endl;
             robot_0.setOperateMode(rokae::OperateMode::automatic, ec);
             if (ec) {
                 std::cerr << "setOperateMode failed: " << ec.message() << std::endl;
@@ -2026,7 +1315,7 @@ bool AR5::switchServoMode_v4(bool mode) {
             }
             ec.clear();
 
-            std::cout << "[switchServoMode_v4] stage=setMotionControlMode(RtCommand)" << std::endl;
+            std::cout << "[switchServoMode_vr] stage=setMotionControlMode(RtCommand)" << std::endl;
             robot_0.setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
             if (ec) {
                 std::cerr << "setMotionControlMode(RtCommand) failed: " << ec.message() << std::endl;
@@ -2034,7 +1323,7 @@ bool AR5::switchServoMode_v4(bool mode) {
             }
             ec.clear();
 
-            std::cout << "[switchServoMode_v4] stage=setPowerState(true)" << std::endl;
+            std::cout << "[switchServoMode_vr] stage=setPowerState(true)" << std::endl;
             robot_0.setPowerState(true, ec);
             if (ec) {
                 std::cerr << "setPowerState failed: " << ec.message() << std::endl;
@@ -2043,11 +1332,12 @@ bool AR5::switchServoMode_v4(bool mode) {
             ec.clear();
 
             robot_0.startReceiveRobotState(
-                std::chrono::milliseconds(1),
-                {rokae::RtSupportedFields::jointPos_m});
+                state_receive_period_,
+                {rokae::RtSupportedFields::tcpPose_m,
+                 rokae::RtSupportedFields::jointPos_m});
             rt_state_receiving_.store(true);
 
-            std::cout << "[switchServoMode_v4] stage=getRtMotionController" << std::endl;
+            std::cout << "[switchServoMode_vr] stage=getRtMotionController" << std::endl;
             rtCon_ = robot_0.getRtMotionController().lock();
             if (!rtCon_) {
                 std::cerr << "getRtMotionController failed" << std::endl;
@@ -2101,34 +1391,44 @@ bool AR5::switchServoMode_v4(bool mode) {
             // rtCon_->MoveJ(0.3, robot_0.jointPos(ec), q_drag_xm3);
             // sleep(2);
 
-            rtCon_->setServoJoint(servo_period_s_, servo_lookahead_s_, servo_kp_, ec);
+            std::cout << "[switchServoMode_vr] setServoJoint"
+                      << " profile=" << getControlProfileStatus().profile
+                      << " period_s=" << servo_period_s_
+                      << " lookahead_s=" << servo_lookahead_s_
+                      << " gain=" << servo_gain_ << std::endl;
+            rtCon_->setServoJoint(
+                servo_period_s_, servo_lookahead_s_, servo_gain_, ec);
             if (ec) {
                 std::cerr << "setServoJoint failed: " << ec.message() << std::endl;
                 return false;
             }
-            std::cout << "[switchServoMode_v4] stage=startMove(jointPosition)" << std::endl;
+            std::cout << "[switchServoMode_vr] stage=startMove(jointPosition)" << std::endl;
             rtCon_->startMove(rokae::RtControllerMode::jointPosition);
 
             // 可选：立刻 prime 几帧当前关节，避免 startMove 后空窗
             rtCon_->sendCommand(cmd_joint_value_left);
 
-           
+
             is_servo_mode_left = true;
             is_servo_mode_.store(true);
            
-            rt_joint_servo_started_ = true;
-            rt_use_control_loop_v4_ = true;
+            rt_servo_started_ = true;
+            rt_cartesian_servo_active_ = false;
+            rt_vla_servo_active_ = false;
+            rt_joint_servo_active_ = true;
 
 
-            std::cout << "servo mode enabled (v4 joint_s_line)" << std::endl;
+            std::cout << "servo mode enabled (VR joint_s_line)" << std::endl;
             return true;
         }
 
         is_servo_mode_left = false;
         is_servo_mode_.store(false);
         servo_mode_mask_.store(0);
-        rt_joint_servo_started_ = false;
-        rt_use_control_loop_v4_ = false;
+        rt_servo_started_ = false;
+        rt_joint_servo_active_ = false;
+        rt_vla_servo_active_ = false;
+        rt_cartesian_servo_active_ = false;
         if (rtCon_) {
             try { rtCon_->stopMove(); } catch (...) {}
             try { rtCon_->stopServoJoint(); } catch (...) {}
@@ -2141,20 +1441,17 @@ bool AR5::switchServoMode_v4(bool mode) {
         }
         rtCon_.reset();
         robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
-        std::cout << "servo mode disabled (v4 joint_s_line)" << std::endl;
+        std::cout << "servo mode disabled (VR joint_s_line)" << std::endl;
         return true;
     } catch (const std::exception &e) {
-        std::cerr << "switchServoMode_v4 exception: " << e.what() << std::endl;
+        std::cerr << "switchServoMode_vr exception: " << e.what() << std::endl;
         return false;
     }
 }
 
-// VLA 专用伺服模式：与 switchServoMode_v4 完全同款逻辑（同样复用 rt_use_control_loop_v4_
-// 的下发路径，原样把 shmArmIn 透传给 sendCommand），唯一区别是 setServoJoint 使用
-// servo_period_vla_s_ / servo_lookahead_vla_s_(40ms / 80ms)，并把控制线程的生效周期
-// rt_active_servo_period_s_ 改为 40ms，以匹配 VLA ~33ms 的推理节拍、消除 8ms 下的 30Hz 抖动。
-// 启用/禁用都只动 VLA 自己的状态，绝不影响 v4 与 VR。
-bool AR5::switchServoMode_VLA(bool mode) {
+// VLA/RL joint ServoJ 共用此实现；RT 周期由当前选择的 arm profile 提供。
+// Python 策略侧可以按独立推理频率更新共享内存目标。
+bool AR5::switchServoModeDirectJointImpl(bool mode) {
     std::error_code ec;
     try {
         if (mode) {
@@ -2191,7 +1488,7 @@ bool AR5::switchServoMode_VLA(bool mode) {
             ec.clear();
 
             robot_0.startReceiveRobotState(
-                std::chrono::milliseconds(1),
+                state_receive_period_,
                 {rokae::RtSupportedFields::jointPos_m});
             rt_state_receiving_.store(true);
 
@@ -2237,9 +1534,13 @@ bool AR5::switchServoMode_VLA(bool mode) {
                 cmd_joint_value_left.joints[i] = q_now[i];
             }
 
-            std::cout << "[switchServoMode_VLA] setServoJoint period=" << servo_period_vla_s_
-                      << " lookahead=" << servo_lookahead_vla_s_ << std::endl;
-            rtCon_->setServoJoint(servo_period_vla_s_, servo_lookahead_vla_s_, servo_kp_, ec);
+            std::cout << "[switchServoMode_VLA] setServoJoint"
+                      << " profile=" << getControlProfileStatus().profile
+                      << " period_s=" << servo_period_vla_s_
+                      << " lookahead_s=" << servo_lookahead_vla_s_
+                      << " gain=" << servo_kp_vla_ << std::endl;
+            rtCon_->setServoJoint(
+                servo_period_vla_s_, servo_lookahead_vla_s_, servo_kp_vla_, ec);
             if (ec) {
                 std::cerr << "setServoJoint failed: " << ec.message() << std::endl;
                 return false;
@@ -2250,27 +1551,26 @@ bool AR5::switchServoMode_VLA(bool mode) {
             // 立刻 prime 当前关节，避免 startMove 后空窗
             rtCon_->sendCommand(cmd_joint_value_left);
 
-            // 控制线程下发节拍切到 40ms，与 setServoJoint 周期一致
-            rt_active_servo_period_s_.store(servo_period_vla_s_);
-
             is_servo_mode_left = true;
             is_servo_mode_.store(true);
 
-            rt_joint_servo_started_ = true;
-            rt_use_control_loop_v4_ = true;  // 复用 v4 的 shmArmIn->sendCommand 透传路径
+            rt_servo_started_ = true;
+            rt_joint_servo_active_ = false;
+            rt_vla_servo_active_ = true;
+            rt_cartesian_servo_active_ = false;
 
-            std::cout << "servo mode enabled (VLA joint_s_line, " << servo_period_vla_s_ * 1000.0
-                      << "ms)" << std::endl;
+            std::cout << "servo mode enabled (VLA joint_s_line, period_s="
+                      << servo_period_vla_s_ << ")" << std::endl;
             return true;
         }
 
         is_servo_mode_left = false;
         is_servo_mode_.store(false);
         servo_mode_mask_.store(0);
-        rt_joint_servo_started_ = false;
-        rt_use_control_loop_v4_ = false;
-        // 还原控制线程下发节拍为默认 8ms，避免影响后续 v4/VR
-        rt_active_servo_period_s_.store(servo_period_s_);
+        rt_servo_started_ = false;
+        rt_joint_servo_active_ = false;
+        rt_vla_servo_active_ = false;
+        rt_cartesian_servo_active_ = false;
         if (rtCon_) {
             try { rtCon_->stopMove(); } catch (...) {}
             try { rtCon_->stopServoJoint(); } catch (...) {}
@@ -2291,10 +1591,21 @@ bool AR5::switchServoMode_VLA(bool mode) {
     }
 }
 
-// RL 专用伺服模式：暂时和 v4 完全一样(8ms)，独立出来给 RL 调试用，改它不影响 v4 / VLA / VR。
-// 每一步都打 [switchServoMode_RL] stage 日志，方便定位卡在哪一步。
-bool AR5::switchServoMode_RL(bool mode) {
+// VR/VLA/RL Cartesian profile 共用此 SDK ServoL 笛卡尔空间伺服实现。
+// switch 只启动 Cartesian RT mode 并把当前 TCP prime 到 shmArmIn.left_arm_cart；
+// 实时 loop 再按 shmArmIn.left_arm_cart 透传下发。
+bool AR5::switchServoModeCartesianImpl(bool mode) {
     std::error_code ec;
+    struct SwitchingGuard {
+        AR5 *self;
+        explicit SwitchingGuard(AR5 *driver) : self(driver) {
+            self->rt_switching_.store(true);
+        }
+        ~SwitchingGuard() {
+            self->rt_switching_.store(false);
+        }
+    } switching_guard(this);
+
     try {
         if (mode) {
 
@@ -2331,8 +1642,9 @@ bool AR5::switchServoMode_RL(bool mode) {
             ec.clear();
 
             robot_0.startReceiveRobotState(
-                std::chrono::milliseconds(1),
-                {rokae::RtSupportedFields::jointPos_m});
+                state_receive_period_,
+                {rokae::RtSupportedFields::tcpPose_m,
+                 rokae::RtSupportedFields::jointPos_m});
             rt_state_receiving_.store(true);
 
             std::cout << "[switchServoMode_RL] stage=getRtMotionController" << std::endl;
@@ -2346,71 +1658,111 @@ bool AR5::switchServoMode_RL(bool mode) {
 
             robot_0.updateRobotState(std::chrono::milliseconds(1));
 
+            std::array<double, 16> tcp_tf{};
+            if (robot_0.getStateData(rokae::RtSupportedFields::tcpPose_m, tcp_tf) != 0) {
+                const auto posture = robot_0.posture(rokae::CoordinateType::flangeInBase, ec);
+                if (ec) {
+                    std::cerr << "[switchServoMode_RL] posture(flangeInBase) fallback failed: "
+                              << ec.message() << std::endl;
+                    return false;
+                }
+                ec.clear();
+                rokae::Utils::postureToTransArray(posture, tcp_tf);
+            }
+
             std::array<double, 7> q_now{};
-            if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) != 0) {
+            if (robot_0.getStateData(
+                    rokae::RtSupportedFields::jointPos_m,
+                    q_now) != 0) {
                 q_now = robot_0.jointPos(ec);
+                if (ec) {
+                    std::cerr << "[switchServoMode_RL] jointPos fallback failed: "
+                              << ec.message() << std::endl;
+                    return false;
+                }
+                ec.clear();
             }
-
-            cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-            //第一帧同步
-            Data::armStruct arm_sync{};
             for (int i = 0; i < arm_dof; ++i) {
-                cmd_joint_value_left.joints[i] = q_now[i];
-
-                arm_sync.left_arm_joints[i] = q_now[i];
-                arm_sync.right_arm_joints[i] = 0.0;
-
                 dc.armOut.left_arm_joints[i] = q_now[i];
-                dc.armOut.right_arm_joints[i] = 0.0;
             }
 
-            std::memset(arm_sync.left_arm_cart, 0, sizeof(arm_sync.left_arm_cart));
-            std::memset(arm_sync.right_arm_cart, 0, sizeof(arm_sync.right_arm_cart));
-            std::memset(dc.armOut.left_arm_cart, 0, sizeof(dc.armOut.left_arm_cart));
-            std::memset(dc.armOut.right_arm_cart, 0, sizeof(dc.armOut.right_arm_cart));
+            std::array<double, 6> tcp_posture{};
+            rokae::Utils::transArrayToPosture(tcp_tf, tcp_posture); //这里只能是m，因为
 
-            dc.armIn = arm_sync;
+            rokae::CartesianPosition cmd_cart;
+            cmd_cart.pos = tcp_tf;
+            cmd_cart.hasElbow = true;
+            cmd_cart.elbow = q_now[2];
+            dc.shmArmIn.get(&dc.armIn, true);
+            dc.armIn.left_arm_cart[0] = tcp_posture[0] * 1000; //这里为mm。
+            dc.armIn.left_arm_cart[1] = tcp_posture[1] * 1000;
+            dc.armIn.left_arm_cart[2] = tcp_posture[2] * 1000;
+            dc.armIn.left_arm_cart[3] = rad2deg(tcp_posture[3]);
+            dc.armIn.left_arm_cart[4] = rad2deg(tcp_posture[4]);
+            dc.armIn.left_arm_cart[5] = rad2deg(tcp_posture[5]);
+            dc.armIn.elbow_left = q_now[2];
+            dc.armIn.elbow_right = 0.0;
+            dc.armIn.elbow_left_enabled = false;
+            dc.armIn.elbow_right_enabled = false;
+            std::copy_n(dc.armIn.left_arm_cart, 6, dc.armOut.left_arm_cart);
             dc.shmArmIn.set(&dc.armIn);
             dc.shmArmOut.set(&dc.armOut);
 
-            for (int i = 0; i < arm_dof; ++i) {
-                cmd_joint_value_left.joints[i] = q_now[i];
-            }
-
-            std::cout << "[switchServoMode_RL] setServoJoint period=" << servo_period_s_
-                      << " lookahead=" << servo_lookahead_s_ << " (暂同 v4 8ms)" << std::endl;
-            rtCon_->setServoJoint(servo_period_s_, servo_lookahead_s_, servo_kp_, ec);
+            std::cout << "[switchServoMode_RL] setServoJoint"
+                      << " profile=" << getControlProfileStatus().profile
+                      << " period_s=" << servo_period_rl_s_
+                      << " lookahead_s=" << servo_lookahead_rl_s_
+                      << " gain=" << servo_kp_rl_
+                      << " (Cartesian ServoL)" << std::endl;
+            rtCon_->setServoJoint(
+                servo_period_rl_s_, servo_lookahead_rl_s_, servo_kp_rl_, ec);
             if (ec) {
                 std::cerr << "[switchServoMode_RL] setServoJoint failed: " << ec.message() << std::endl;
                 return false;
             }
-            std::cout << "[switchServoMode_RL] stage=startMove(jointPosition)" << std::endl;
-            rtCon_->startMove(rokae::RtControllerMode::jointPosition);
+            std::cout << "[switchServoMode_RL] stage=startMove(cartesianPosition)" << std::endl;
+            rtCon_->startMove(rokae::RtControllerMode::cartesianPosition);
 
-            // 立刻 prime 当前关节，避免 startMove 后空窗
-            rtCon_->sendCommand(cmd_joint_value_left);
-
-            // 控制线程下发节拍 = v4 的 8ms
-            rt_active_servo_period_s_.store(servo_period_s_);
+            // 立刻 prime 当前笛卡尔位姿，避免 startMove 后空窗或读到旧 shm 目标。
+            rtCon_->sendCommand(cmd_cart);
+            rt_last_safe_cart_tf_ = tcp_tf;
+            rt_last_safe_cart_elbow_ = q_now[2];
+            rt_has_last_safe_cart_ = true;
+            rt_rl_cart_interpolator_.reset(
+                cartesian_pose_from_tf(tcp_tf), steady_now_seconds());
+            rt_rl_cart_send_count_ = 0;
+            rt_rl_cart_retarget_count_ = 0;
+            rt_rl_cart_ik_reject_count_ = 0;
+            rt_rl_cart_shadow_allow_count_ = 0;
+            rt_rl_cart_cycle_overrun_count_ = 0;
 
             is_servo_mode_left = true;
             is_servo_mode_.store(true);
 
-            rt_joint_servo_started_ = true;
-            rt_use_control_loop_v4_ = true;  // 复用 v4 的 shmArmIn->sendCommand 透传路径
+            rt_servo_started_ = true;
+            rt_joint_servo_active_ = false;
+            rt_vla_servo_active_ = false;
+            rt_cartesian_servo_active_ = true;
 
-            std::cout << "servo mode enabled (RL joint_s_line, " << servo_period_s_ * 1000.0
-                      << "ms)" << std::endl;
+            std::cout << "servo mode enabled (RL Cartesian ServoL, period_s="
+                      << servo_period_rl_s_
+                      << ", se3_interpolation="
+                      << (rt_rl_cart_interpolation_enabled_ ? "enabled" : "disabled")
+                      << ", segment_s=" << rl_transition_period_s_
+                      << ")" << std::endl;
             return true;
         }
 
         is_servo_mode_left = false;
         is_servo_mode_.store(false);
         servo_mode_mask_.store(0);
-        rt_joint_servo_started_ = false;
-        rt_use_control_loop_v4_ = false;
-        rt_active_servo_period_s_.store(servo_period_s_);
+        rt_servo_started_ = false;
+        rt_joint_servo_active_ = false;
+        rt_vla_servo_active_ = false;
+        rt_cartesian_servo_active_ = false;
+        rt_has_last_safe_cart_ = false;
         if (rtCon_) {
+            try { rtCon_->stopLoop(); } catch (...) {}
             try { rtCon_->stopMove(); } catch (...) {}
             try { rtCon_->stopServoJoint(); } catch (...) {}
         }
@@ -2422,7 +1774,12 @@ bool AR5::switchServoMode_RL(bool mode) {
         }
         rtCon_.reset();
         robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
-        std::cout << "servo mode disabled (RL joint_s_line)" << std::endl;
+        if (ec) {
+            std::cerr << "[switchServoMode_RL] setMotionControlMode(NrtCommand) failed: "
+                      << ec.message() << std::endl;
+            return false;
+        }
+        std::cout << "servo mode disabled (RL Cartesian ServoL)" << std::endl;
         return true;
     } catch (const std::exception &e) {
         std::cerr << "switchServoMode_RL exception: " << e.what() << std::endl;
@@ -2430,930 +1787,6 @@ bool AR5::switchServoMode_RL(bool mode) {
     }
 }
 
-bool AR5::switchServoMode_v5(bool mode) {
-    std::error_code ec;
-
-    auto clear_v5_trace = [this]() {
-        rt_v5_last_callback_seq_.store(0);
-        for (auto &joint : rt_v5_last_callback_cmd_) {
-            joint.store(0.0);
-        }
-    };
-
-    auto stop_rt_session = [this, &ec, &clear_v5_trace]() {
-        is_servo_mode_left = false;
-        is_servo_mode_.store(false);
-        servo_mode_mask_.store(0);
-        mode_ret = 1;
-        rt_v5_servoj_thread_stop_.store(true);
-        if (rt_v5_servoj_thread_.joinable()) {
-            rt_v5_servoj_thread_.join();
-        }
-        rt_v5_servoj_thread_running_.store(false);
-
-        try {
-            if (follow_position_v3_) {
-                follow_position_v3_->stop();
-            }
-        } catch (...) {
-        }
-        follow_position_v3_.reset();
-        follow_model_v3_.reset();
-
-        if (rtCon_) {
-            try { rtCon_->stopLoop(); } catch (...) {}
-            try { rtCon_->stopMove(); } catch (...) {}
-            try { rtCon_->stopServoJoint(); } catch (...) {}
-        }
-        try {
-            robot_0.stopReceiveRobotState();
-        } catch (...) {
-        }
-
-        rtCon_.reset();
-        rt_joint_servo_started_ = false;
-        rt_use_control_loop_fallback_ = false;
-        rt_use_control_loop_v3_ = false;
-        rt_control_loop_v3_started_ = false;
-        rt_use_control_loop_v4_ = false;
-        rt_control_loop_v4_started_ = false;
-        rt_use_control_loop_v5_ = false;
-        rt_control_loop_v5_started_ = false;
-        rt_v3_update_count_.store(0);
-        rt_v4_update_count_.store(0);
-        rt_v5_update_count_.store(0);
-        clear_v5_trace();
-
-        ec.clear();
-        robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
-        ec.clear();
-    };
-
-    try {
-        if (mode) {
-            if (!clearError()) {
-                return false;
-            }
-
-            if (rtCon_ || rt_joint_servo_started_ || is_servo_mode_left ||
-                rt_control_loop_v3_started_ || rt_control_loop_v4_started_ ||
-                rt_control_loop_v5_started_) {
-                stop_rt_session();
-            }
-
-            is_servo_mode_left = false;
-            is_servo_mode_.store(false);
-            servo_mode_mask_.store(0);
-            mode_ret = 1;
-            rt_joint_servo_started_ = false;
-            rt_use_control_loop_fallback_ = false;
-            rt_use_control_loop_v3_ = false;
-            rt_control_loop_v3_started_ = false;
-            rt_use_control_loop_v4_ = false;
-            rt_control_loop_v4_started_ = false;
-            rt_use_control_loop_v5_ = false;
-            rt_control_loop_v5_started_ = false;
-            rt_v5_servoj_thread_stop_.store(true);
-            if (rt_v5_servoj_thread_.joinable()) {
-                rt_v5_servoj_thread_.join();
-            }
-            rt_v5_servoj_thread_running_.store(false);
-            rt_v3_update_count_.store(0);
-            rt_v4_update_count_.store(0);
-            rt_v5_update_count_.store(0);
-            clear_v5_trace();
-
-            constexpr unsigned kV5RtNetworkTolerance = 50;
-            std::cout << "[switchServoMode_v5] stage=setRtNetworkTolerance("
-                      << kV5RtNetworkTolerance << ")" << std::endl;
-            robot_0.setRtNetworkTolerance(kV5RtNetworkTolerance, ec);
-            if (ec) {
-                std::cerr << "setRtNetworkTolerance failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v5] stage=setOperateMode(automatic)" << std::endl;
-            robot_0.setOperateMode(rokae::OperateMode::automatic, ec);
-            if (ec) {
-                std::cerr << "setOperateMode failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v5] stage=setMotionControlMode(RtCommand)" << std::endl;
-            robot_0.setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
-            if (ec) {
-                std::cerr << "setMotionControlMode(RtCommand) failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v5] stage=setPowerState(true)" << std::endl;
-            robot_0.setPowerState(true, ec);
-            if (ec) {
-                std::cerr << "setPowerState failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v5] stage=getRtMotionController" << std::endl;
-            rtCon_ = robot_0.getRtMotionController().lock();
-            if (!rtCon_) {
-                std::cerr << "getRtMotionController failed" << std::endl;
-                return false;
-            }
-
-            try {
-                robot_0.stopReceiveRobotState();
-            } catch (...) {
-            }
-
-            std::cout << "[switchServoMode_v5] stage=startReceiveRobotState(1ms,jointPos_m)" << std::endl;
-            robot_0.startReceiveRobotState(
-                std::chrono::milliseconds(1),
-                {rokae::RtSupportedFields::jointPos_m});
-
-            std::array<double, 7> q_now{};
-            try {
-                while (robot_0.updateRobotState(std::chrono::steady_clock::duration::zero())) {
-                }
-                robot_0.updateRobotState(std::chrono::milliseconds(1));
-            } catch (const std::exception &e) {
-                std::cerr << "updateRobotState before v5 start failed: " << e.what() << std::endl;
-            }
-
-            if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) != 0) {
-                const auto q = robot_0.jointPos(ec);
-                if (ec) {
-                    std::cerr << "jointPos failed before v5 start: " << ec.message() << std::endl;
-                    return false;
-                }
-                std::copy_n(q.begin(), arm_dof, q_now.begin());
-            }
-
-            cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-            for (int i = 0; i < arm_dof; ++i) {
-                cmd_joint_value_left.joints[i] = q_now[i];
-                rt_v5_last_callback_cmd_[i].store(q_now[i]);
-            }
-            rt_v5_last_callback_seq_.store(0);
-            rt_v5_servoj_thread_stop_.store(false);
-            rt_v5_servoj_thread_running_.store(false);
-
-            Data::armStruct arm_cmd{};
-            for (int i = 0; i < arm_dof; ++i) {
-                arm_cmd.left_arm_joints[i] = q_now[i];
-            }
-            std::memset(arm_cmd.right_arm_joints, 0, sizeof(arm_cmd.right_arm_joints));
-            std::memset(arm_cmd.left_arm_cart, 0, sizeof(arm_cmd.left_arm_cart));
-            std::memset(arm_cmd.right_arm_cart, 0, sizeof(arm_cmd.right_arm_cart));
-            dc.shmArmIn.set(&arm_cmd);
-
-            std::cout << "[switchServoMode_v5] stage=setServoJoint T="
-                      << servo_period_s_ << " lookahead=" << servo_lookahead_s_
-                      << " kp=" << servo_kp_ << std::endl;
-            rtCon_->setServoJoint(servo_period_s_, servo_lookahead_s_, servo_kp_, ec);
-            if (ec) {
-                std::cerr << "setServoJoint failed: " << ec.message() << std::endl;
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v5] stage=startMove(jointPosition)" << std::endl;
-            rtCon_->startMove(rokae::RtControllerMode::jointPosition);
-
-            try {
-                const auto servo_period = std::chrono::duration<double>(servo_period_s_);
-                auto next_prime_tick = std::chrono::steady_clock::now();
-                for (int i = 0; i < 3; ++i) {
-                    {
-                        std::lock_guard<std::mutex> lock(mtx);
-                        rtCon_->sendCommand(cmd_joint_value_left);
-                    }
-                    next_prime_tick += std::chrono::duration_cast<std::chrono::steady_clock::duration>(servo_period);
-                    std::this_thread::sleep_until(next_prime_tick);
-                }
-            } catch (const std::exception &e) {
-                std::cerr << "initial sendCommand(JointPosition) prime failed: "
-                          << e.what() << std::endl;
-                try { rtCon_->stopMove(); } catch (...) {}
-                try { rtCon_->stopServoJoint(); } catch (...) {}
-                return false;
-            }
-
-            is_servo_mode_left = true;
-            is_servo_mode_.store(true);
-            servo_mode_mask_.store(1);
-            rt_joint_servo_started_ = true;
-            rt_use_control_loop_v5_ = true;
-            rt_control_loop_v5_started_ = true;
-            mode_ret = 2;
-
-            rt_v5_servoj_thread_ = std::thread([this]() {
-                auto fmt_joint_deg_local = [](const std::array<double, 7> &q) {
-                    std::ostringstream oss;
-                    oss << "[";
-                    for (int i = 0; i < 7; ++i) {
-                        oss << std::fixed << std::setprecision(3) << rad2deg(q[i]);
-                        if (i + 1 != 7) {
-                            oss << ", ";
-                        }
-                    }
-                    oss << "]";
-                    return oss.str();
-                };
-
-                rt_v5_servoj_thread_running_.store(true);
-                sched_param sch{};
-                sch.sched_priority = 85;
-                pthread_setschedparam(pthread_self(), SCHED_FIFO, &sch);
-
-                cpu_set_t cpuset;
-                CPU_ZERO(&cpuset);
-                CPU_SET(1, &cpuset);
-                pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
-
-                uint64_t tick = 0;
-                const auto sleep_dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::duration<double>(0.02));
-                auto next_tick = std::chrono::steady_clock::now();
-                bool have_last_target = false;
-                std::array<double, 7> last_target{};
-                std::string last_send_err;
-
-                while (!rt_v5_servoj_thread_stop_.load()) {
-                    const auto loop_begin = std::chrono::steady_clock::now();
-                    Data::armStruct arm_in{};
-                    dc.shmArmIn.get(&arm_in, true);
-                    dc.shmArmOut.get(&dc.armOut, true);
-
-                    std::array<double, 7> q_target{};
-                    std::array<double, 7> q_actual{};
-                    for (int i = 0; i < arm_dof; ++i) {
-                        q_actual[i] = dc.armOut.left_arm_joints[i];
-                    }
-
-                    rokae::JointPosition cmd(arm_dof, 0.0);
-                    for (int i = 0; i < arm_dof; ++i) {
-                        q_target[i] = arm_in.left_arm_joints[i];
-                        cmd.joints[i] = q_target[i];
-                    }
-
-                    try {
-                        std::lock_guard<std::mutex> lock(mtx);
-                        rtCon_->sendCommand(cmd);
-                        cmd_joint_value_left = cmd;
-                    } catch (const std::exception &e) {
-                        const std::string send_err = e.what();
-                        std::cerr << "[RT v5 servoj] sendCommand failed: " << send_err << std::endl;
-                        if (send_err != last_send_err) {
-                            std::cerr << "[RT v5 servoj][EDGE] tick=" << tick
-                                      << " send_error_changed"
-                                      << " target_deg=" << fmt_joint_deg_local(q_target)
-                                      << " actual_deg=" << fmt_joint_deg_local(q_actual)
-                                      << std::endl;
-                            last_send_err = send_err;
-                        }
-                    }
-
-                    const uint64_t seq = rt_v5_update_count_.fetch_add(1) + 1;
-                    for (int i = 0; i < arm_dof; ++i) {
-                        rt_v5_last_callback_cmd_[i].store(cmd.joints[i]);
-                    }
-                    rt_v5_last_callback_seq_.store(seq);
-
-                    double max_target_step_deg = 0.0;
-                    if (have_last_target) {
-                        for (int i = 0; i < arm_dof; ++i) {
-                            max_target_step_deg = std::max(
-                                max_target_step_deg,
-                                std::abs(rad2deg(q_target[i] - last_target[i])));
-                        }
-                    }
-
-                    if (have_last_target && max_target_step_deg > 0.2) {
-                        double max_diff_deg = 0.0;
-                        for (int i = 0; i < arm_dof; ++i) {
-                            max_diff_deg = std::max(
-                                max_diff_deg,
-                                std::abs(rad2deg(cmd.joints[i] - q_actual[i])));
-                        }
-                        std::cerr << "[RT v5 servoj][EDGE] tick=" << seq
-                                  << " max_target_step_deg=" << max_target_step_deg
-                                  << " max_target_actual_diff_deg=" << max_diff_deg
-                                  << " target_deg=" << fmt_joint_deg_local(q_target)
-                                  << " actual_deg=" << fmt_joint_deg_local(q_actual)
-                                  << std::endl;
-                    }
-
-                    if (seq % 200 == 0) {
-                        double max_diff_deg = 0.0;
-                        for (int i = 0; i < arm_dof; ++i) {
-                            max_diff_deg = std::max(
-                                max_diff_deg,
-                                std::abs(rad2deg(cmd.joints[i] - q_actual[i])));
-                        }
-                        std::cerr << "[RT v5 servoj] tick=" << seq
-                                  << " target_deg=" << fmt_joint_deg_local(q_target)
-                                  << " actual_deg=" << fmt_joint_deg_local(q_actual)
-                                  << " max_target_actual_diff_deg=" << max_diff_deg
-                                  << std::endl;
-                    }
-
-                    last_target = q_target;
-                    have_last_target = true;
-
-                    ++tick;
-                    const auto elapsed = std::chrono::steady_clock::now() - loop_begin;
-                    if (elapsed > sleep_dt + std::chrono::milliseconds(2)) {
-                        std::cerr << "[RT v5 servoj][OVERRUN] tick=" << seq
-                                  << " elapsed_ms="
-                                  << std::chrono::duration<double, std::milli>(elapsed).count()
-                                  << " period_ms="
-                                  << std::chrono::duration<double, std::milli>(sleep_dt).count()
-                                  << std::endl;
-                    }
-                    next_tick += sleep_dt;
-                    const auto now_after_work = std::chrono::steady_clock::now();
-                    if (now_after_work < next_tick) {
-                        std::this_thread::sleep_until(next_tick);
-                    } else {
-                        next_tick = now_after_work;
-                    }
-                }
-
-                rt_v5_servoj_thread_running_.store(false);
-            });
-
-            std::cout << "servo mode enabled (v5 servoj internal sender)" << std::endl;
-            return true;
-        }
-
-        stop_rt_session();
-        std::cout << "servo mode disabled (v5 servoj internal sender)" << std::endl;
-        return true;
-    } catch (const std::exception &e) {
-        std::cerr << "switchServoMode_v5 exception: " << e.what() << std::endl;
-        return false;
-    }
-}
-
-bool AR5::switchServoMode_v6(bool mode) {
-    std::error_code ec;
-
-    auto clear_v6_trace = [this]() {
-        rt_v6_last_callback_seq_.store(0);
-        for (auto &joint : rt_v6_last_callback_cmd_) {
-            joint.store(0.0);
-        }
-    };
-
-    auto stop_rt_session = [this, &ec, &clear_v6_trace]() {
-        is_servo_mode_left = false;
-        is_servo_mode_.store(false);
-        servo_mode_mask_.store(0);
-        mode_ret = 1;
-
-        rt_v5_servoj_thread_stop_.store(true);
-        if (rt_v5_servoj_thread_.joinable()) {
-            rt_v5_servoj_thread_.join();
-        }
-        rt_v5_servoj_thread_running_.store(false);
-
-        try {
-            if (follow_position_v3_) {
-                follow_position_v3_->stop();
-            }
-        } catch (...) {
-        }
-        follow_position_v3_.reset();
-        follow_model_v3_.reset();
-
-        if (rtCon_) {
-            try { rtCon_->stopLoop(); } catch (...) {}
-            try { rtCon_->stopMove(); } catch (...) {}
-            try { rtCon_->stopServoJoint(); } catch (...) {}
-        }
-        try {
-            robot_0.stopReceiveRobotState();
-        } catch (...) {
-        }
-
-        rtCon_.reset();
-        rt_joint_servo_started_ = false;
-        rt_use_control_loop_fallback_ = false;
-        rt_use_control_loop_v3_ = false;
-        rt_control_loop_v3_started_ = false;
-        rt_use_control_loop_v4_ = false;
-        rt_control_loop_v4_started_ = false;
-        rt_use_control_loop_v5_ = false;
-        rt_control_loop_v5_started_ = false;
-        rt_use_control_loop_v6_ = false;
-        rt_control_loop_v6_started_ = false;
-        rt_v3_update_count_.store(0);
-        rt_v4_update_count_.store(0);
-        rt_v5_update_count_.store(0);
-        rt_v6_update_count_.store(0);
-        clear_v6_trace();
-
-        ec.clear();
-        robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
-        ec.clear();
-    };
-
-    try {
-        rt_switching_.store(true);
-        auto clear_switching = [this]() {
-            rt_switching_.store(false);
-        };
-
-        if (mode) {
-            if (!clearError()) {
-                clear_switching();
-                return false;
-            }
-
-            if (rtCon_ || rt_joint_servo_started_ || is_servo_mode_left ||
-                rt_control_loop_v3_started_ || rt_control_loop_v4_started_ ||
-                rt_control_loop_v5_started_ || rt_control_loop_v6_started_) {
-                stop_rt_session();
-            }
-
-            is_servo_mode_left = false;
-            is_servo_mode_.store(false);
-            servo_mode_mask_.store(0);
-            mode_ret = 1;
-            rt_joint_servo_started_ = false;
-            rt_use_control_loop_fallback_ = false;
-            rt_use_control_loop_v3_ = false;
-            rt_control_loop_v3_started_ = false;
-            rt_use_control_loop_v4_ = false;
-            rt_control_loop_v4_started_ = false;
-            rt_use_control_loop_v5_ = false;
-            rt_control_loop_v5_started_ = false;
-            rt_use_control_loop_v6_ = false;
-            rt_control_loop_v6_started_ = false;
-            rt_v5_servoj_thread_stop_.store(true);
-            if (rt_v5_servoj_thread_.joinable()) {
-                rt_v5_servoj_thread_.join();
-            }
-            rt_v5_servoj_thread_running_.store(false);
-            rt_v3_update_count_.store(0);
-            rt_v4_update_count_.store(0);
-            rt_v5_update_count_.store(0);
-            rt_v6_update_count_.store(0);
-            clear_v6_trace();
-
-            constexpr unsigned kV6RtNetworkTolerance = 50;
-            std::cout << "[switchServoMode_v6] stage=setRtNetworkTolerance("
-                      << kV6RtNetworkTolerance << ")" << std::endl;
-            robot_0.setRtNetworkTolerance(kV6RtNetworkTolerance, ec);
-            if (ec) {
-                std::cerr << "setRtNetworkTolerance failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v6] stage=setOperateMode(automatic)" << std::endl;
-            robot_0.setOperateMode(rokae::OperateMode::automatic, ec);
-            if (ec) {
-                std::cerr << "setOperateMode failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v6] stage=setMotionControlMode(RtCommand)" << std::endl;
-            robot_0.setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
-            if (ec) {
-                std::cerr << "setMotionControlMode(RtCommand) failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v6] stage=setPowerState(true)" << std::endl;
-            robot_0.setPowerState(true, ec);
-            if (ec) {
-                std::cerr << "setPowerState failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v6] stage=getRtMotionController" << std::endl;
-            rtCon_ = robot_0.getRtMotionController().lock();
-            if (!rtCon_) {
-                std::cerr << "getRtMotionController failed" << std::endl;
-                clear_switching();
-                return false;
-            }
-
-            try {
-                robot_0.stopReceiveRobotState();
-            } catch (...) {
-            }
-
-            std::cout << "[switchServoMode_v6] stage=startReceiveRobotState(1ms,jointPos_m)" << std::endl;
-            robot_0.startReceiveRobotState(
-                std::chrono::milliseconds(1),
-                {rokae::RtSupportedFields::jointPos_m});
-
-            std::array<double, 7> q_now{};
-            try {
-                while (robot_0.updateRobotState(std::chrono::steady_clock::duration::zero())) {
-                }
-                robot_0.updateRobotState(std::chrono::milliseconds(1));
-            } catch (const std::exception &e) {
-                std::cerr << "updateRobotState before v6 start failed: " << e.what() << std::endl;
-            }
-
-            if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) != 0) {
-                const auto q = robot_0.jointPos(ec);
-                if (ec) {
-                    std::cerr << "jointPos failed before v6 start: " << ec.message() << std::endl;
-                    clear_switching();
-                    return false;
-                }
-                std::copy_n(q.begin(), arm_dof, q_now.begin());
-            }
-
-            cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-            Data::armStruct arm_cmd{};
-            for (int i = 0; i < arm_dof; ++i) {
-                cmd_joint_value_left.joints[i] = q_now[i];
-                arm_cmd.left_arm_joints[i] = q_now[i];
-                rt_v6_last_callback_cmd_[i].store(q_now[i]);
-                actJoint[0].joints[i] = q_now[i];
-                dc.armOut.left_arm_joints[i] = q_now[i];
-            }
-            rt_v6_last_callback_seq_.store(0);
-            std::memset(arm_cmd.right_arm_joints, 0, sizeof(arm_cmd.right_arm_joints));
-            std::memset(arm_cmd.left_arm_cart, 0, sizeof(arm_cmd.left_arm_cart));
-            std::memset(arm_cmd.right_arm_cart, 0, sizeof(arm_cmd.right_arm_cart));
-            dc.shmArmIn.set(&arm_cmd);
-            std::memset(dc.armOut.right_arm_joints, 0, sizeof(dc.armOut.right_arm_joints));
-            std::memset(dc.armOut.left_arm_cart, 0, sizeof(dc.armOut.left_arm_cart));
-            std::memset(dc.armOut.right_arm_cart, 0, sizeof(dc.armOut.right_arm_cart));
-            dc.shmArmOut.set(&dc.armOut);
-
-            auto last_cmd = std::make_shared<std::array<double, 7>>(q_now);
-            auto last_log_actual = std::make_shared<std::array<double, 7>>(q_now);
-            auto fmt_joint_deg_local = [](const std::array<double, 7> &q) {
-                std::ostringstream oss;
-                oss << "[";
-                for (int i = 0; i < 7; ++i) {
-                    oss << std::fixed << std::setprecision(3) << rad2deg(q[i]);
-                    if (i + 1 != 7) {
-                        oss << ", ";
-                    }
-                }
-                oss << "]";
-                return oss.str();
-            };
-
-            std::cout << "[switchServoMode_v6] stage=setControlLoop(jointPosition, sdk 1ms)" << std::endl;
-            rtCon_->setControlLoop<rokae::JointPosition>(
-                [this, last_cmd, last_log_actual, fmt_joint_deg_local]() mutable {
-                    Data::armStruct arm_in{};
-                    dc.shmArmIn.get(&arm_in, true);
-
-                    rokae::JointPosition cmd(arm_dof, 0.0);
-                    for (int i = 0; i < arm_dof; ++i) {
-                        cmd.joints[i] = arm_in.left_arm_joints[i];
-                        (*last_cmd)[i] = cmd.joints[i];
-                    }
-
-                    std::array<double, 7> q_actual{};
-                    bool got_actual = false;
-                    try {
-                        if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_actual) == 0) {
-                            got_actual = true;
-                        }
-                    } catch (const std::exception &e) {
-                        static std::atomic<uint64_t> state_fail_count{0};
-                        const auto fail_count = state_fail_count.fetch_add(1) + 1;
-                        if (fail_count == 1 || fail_count % 1000 == 0) {
-                            std::cerr << "[RT v6 loop] getStateData failed: "
-                                      << e.what() << " count=" << fail_count << std::endl;
-                        }
-                    }
-
-                    if (got_actual) {
-                        for (int i = 0; i < arm_dof; ++i) {
-                            (*last_log_actual)[i] = q_actual[i];
-                            actJoint[0].joints[i] = q_actual[i];
-                            dc.armOut.left_arm_joints[i] = q_actual[i];
-                        }
-                        std::memset(dc.armOut.right_arm_joints, 0, sizeof(dc.armOut.right_arm_joints));
-                        std::memset(dc.armOut.left_arm_cart, 0, sizeof(dc.armOut.left_arm_cart));
-                        std::memset(dc.armOut.right_arm_cart, 0, sizeof(dc.armOut.right_arm_cart));
-                        dc.shmArmOut.set(&dc.armOut);
-                    } else {
-                        q_actual = *last_log_actual;
-                    }
-
-                    cmd_joint_value_left = cmd;
-                    const uint64_t tick = rt_v6_update_count_.fetch_add(1) + 1;
-                    for (int i = 0; i < arm_dof; ++i) {
-                        rt_v6_last_callback_cmd_[i].store(cmd.joints[i]);
-                    }
-                    rt_v6_last_callback_seq_.store(tick);
-
-                    if (tick % 1000 == 0) {
-                        double max_diff_deg = 0.0;
-                        for (int i = 0; i < arm_dof; ++i) {
-                            max_diff_deg = std::max(
-                                max_diff_deg,
-                                std::abs(rad2deg(cmd.joints[i] - q_actual[i])));
-                        }
-                        std::cerr << "[RT v6 loop] tick=" << tick
-                                  << " target_deg=" << fmt_joint_deg_local(*last_cmd)
-                                  << " actual_deg=" << fmt_joint_deg_local(q_actual)
-                                  << " max_target_actual_diff_deg=" << max_diff_deg
-                                  << std::endl;
-                    }
-
-                    return cmd;
-                },
-                0,
-                true);
-
-            std::cout << "[switchServoMode_v6] stage=startMove(jointPosition)" << std::endl;
-            rtCon_->startMove(rokae::RtControllerMode::jointPosition);
-
-            std::cout << "[switchServoMode_v6] stage=startLoop(false)" << std::endl;
-            rtCon_->startLoop(false);
-
-            is_servo_mode_left = true;
-            is_servo_mode_.store(true);
-            servo_mode_mask_.store(1);
-            rt_joint_servo_started_ = true;
-            rt_use_control_loop_v6_ = true;
-            rt_control_loop_v6_started_ = true;
-            mode_ret = 2;
-
-            clear_switching();
-            std::cout << "servo mode enabled (v6 sdk control loop)" << std::endl;
-            return true;
-        }
-
-        stop_rt_session();
-        clear_switching();
-        std::cout << "servo mode disabled (v6 sdk control loop)" << std::endl;
-        return true;
-    } catch (const std::exception &e) {
-        rt_switching_.store(false);
-        std::cerr << "switchServoMode_v6 exception: " << e.what() << std::endl;
-        return false;
-    }
-}
-
-bool AR5::switchServoMode_v7(bool mode) {
-    std::error_code ec;
-
-    auto clear_v7_trace = [this]() {
-        rt_v4_last_callback_seq_.store(0);
-        for (auto &joint : rt_v4_last_callback_cmd_) {
-            joint.store(0.0);
-        }
-    };
-
-    auto stop_rt_session = [this, &ec, &clear_v7_trace]() {
-        is_servo_mode_left = false;
-        is_servo_mode_.store(false);
-        servo_mode_mask_.store(0);
-        mode_ret = 1;
-
-        rt_v5_servoj_thread_stop_.store(true);
-        if (rt_v5_servoj_thread_.joinable()) {
-            rt_v5_servoj_thread_.join();
-        }
-        rt_v5_servoj_thread_running_.store(false);
-
-        try {
-            if (follow_position_v3_) {
-                follow_position_v3_->stop();
-            }
-        } catch (...) {
-        }
-        follow_position_v3_.reset();
-        follow_model_v3_.reset();
-
-        if (rtCon_) {
-            try { rtCon_->stopLoop(); } catch (...) {}
-            try { rtCon_->stopMove(); } catch (...) {}
-            try { rtCon_->stopServoJoint(); } catch (...) {}
-        }
-        try {
-            robot_0.stopReceiveRobotState();
-            rt_state_receiving_.store(false);
-        } catch (...) {
-            rt_state_receiving_.store(false);
-        }
-
-        rtCon_.reset();
-        rt_joint_servo_started_ = false;
-        rt_use_control_loop_fallback_ = false;
-        rt_use_control_loop_v3_ = false;
-        rt_control_loop_v3_started_ = false;
-        rt_use_control_loop_v4_ = false;
-        rt_control_loop_v4_started_ = false;
-        rt_use_control_loop_v5_ = false;
-        rt_control_loop_v5_started_ = false;
-        rt_use_control_loop_v6_ = false;
-        rt_control_loop_v6_started_ = false;
-        rt_use_control_loop_v7_ = false;
-        rt_control_loop_v7_started_ = false;
-        rt_v3_update_count_.store(0);
-        rt_v4_update_count_.store(0);
-        rt_v5_update_count_.store(0);
-        rt_v6_update_count_.store(0);
-        clear_v7_trace();
-
-        ec.clear();
-        robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
-        ec.clear();
-    };
-
-    try {
-        rt_switching_.store(true);
-        auto clear_switching = [this]() {
-            rt_switching_.store(false);
-        };
-
-        if (mode) {
-            if (!clearError()) {
-                clear_switching();
-                return false;
-            }
-
-            if (rtCon_ || rt_joint_servo_started_ || is_servo_mode_left ||
-                rt_control_loop_v3_started_ || rt_control_loop_v4_started_ ||
-                rt_control_loop_v5_started_ || rt_control_loop_v6_started_ ||
-                rt_control_loop_v7_started_) {
-                stop_rt_session();
-            }
-
-            is_servo_mode_left = false;
-            is_servo_mode_.store(false);
-            servo_mode_mask_.store(0);
-            mode_ret = 1;
-            rt_joint_servo_started_ = false;
-            rt_state_receiving_.store(false);
-            rt_use_control_loop_fallback_ = false;
-            rt_use_control_loop_v3_ = false;
-            rt_control_loop_v3_started_ = false;
-            rt_use_control_loop_v4_ = false;
-            rt_control_loop_v4_started_ = false;
-            rt_use_control_loop_v5_ = false;
-            rt_control_loop_v5_started_ = false;
-            rt_use_control_loop_v6_ = false;
-            rt_control_loop_v6_started_ = false;
-            rt_use_control_loop_v7_ = false;
-            rt_control_loop_v7_started_ = false;
-            rt_v5_servoj_thread_stop_.store(true);
-            if (rt_v5_servoj_thread_.joinable()) {
-                rt_v5_servoj_thread_.join();
-            }
-            rt_v5_servoj_thread_running_.store(false);
-            rt_v3_update_count_.store(0);
-            rt_v4_update_count_.store(0);
-            rt_v5_update_count_.store(0);
-            rt_v6_update_count_.store(0);
-            clear_v7_trace();
-
-            constexpr unsigned kV7RtNetworkTolerance = 50;
-            std::cout << "[switchServoMode_v7] stage=setRtNetworkTolerance("
-                      << kV7RtNetworkTolerance << ")" << std::endl;
-            robot_0.setRtNetworkTolerance(kV7RtNetworkTolerance, ec);
-            if (ec) {
-                std::cerr << "setRtNetworkTolerance failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v7] stage=setOperateMode(automatic)" << std::endl;
-            robot_0.setOperateMode(rokae::OperateMode::automatic, ec);
-            if (ec) {
-                std::cerr << "setOperateMode failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v7] stage=setMotionControlMode(RtCommand)" << std::endl;
-            robot_0.setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
-            if (ec) {
-                std::cerr << "setMotionControlMode(RtCommand) failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v7] stage=setPowerState(true)" << std::endl;
-            robot_0.setPowerState(true, ec);
-            if (ec) {
-                std::cerr << "setPowerState failed: " << ec.message() << std::endl;
-                clear_switching();
-                return false;
-            }
-            ec.clear();
-
-            std::cout << "[switchServoMode_v7] stage=getRtMotionController" << std::endl;
-            rtCon_ = robot_0.getRtMotionController().lock();
-            if (!rtCon_) {
-                std::cerr << "getRtMotionController failed" << std::endl;
-                clear_switching();
-                return false;
-            }
-
-            try {
-                robot_0.stopReceiveRobotState();
-            } catch (...) {
-            }
-
-            std::cout << "[switchServoMode_v7] stage=startReceiveRobotState(1ms,jointPos_m)" << std::endl;
-            robot_0.startReceiveRobotState(
-                std::chrono::milliseconds(1),
-                {rokae::RtSupportedFields::jointPos_m});
-
-            std::array<double, 7> q_now{};
-            try {
-                while (robot_0.updateRobotState(std::chrono::steady_clock::duration::zero())) {
-                }
-                robot_0.updateRobotState(std::chrono::milliseconds(1));
-            } catch (const std::exception &e) {
-                std::cerr << "updateRobotState before v7 start failed: " << e.what() << std::endl;
-            }
-
-            if (robot_0.getStateData(rokae::RtSupportedFields::jointPos_m, q_now) != 0) {
-                const auto q = robot_0.jointPos(ec);
-                if (ec) {
-                    std::cerr << "jointPos failed before v7 start: " << ec.message() << std::endl;
-                    clear_switching();
-                    return false;
-                }
-                std::copy_n(q.begin(), arm_dof, q_now.begin());
-            }
-
-            cmd_joint_value_left = rokae::JointPosition(arm_dof, 0.0);
-            Data::armStruct arm_cmd{};
-            for (int i = 0; i < arm_dof; ++i) {
-                cmd_joint_value_left.joints[i] = q_now[i];
-                arm_cmd.left_arm_joints[i] = q_now[i];
-                rt_v4_last_callback_cmd_[i].store(q_now[i]);
-                actJoint[0].joints[i] = q_now[i];
-                dc.armOut.left_arm_joints[i] = q_now[i];
-            }
-            rt_v4_last_callback_seq_.store(0);
-            std::memset(arm_cmd.right_arm_joints, 0, sizeof(arm_cmd.right_arm_joints));
-            std::memset(arm_cmd.left_arm_cart, 0, sizeof(arm_cmd.left_arm_cart));
-            std::memset(arm_cmd.right_arm_cart, 0, sizeof(arm_cmd.right_arm_cart));
-            dc.shmArmIn.set(&arm_cmd);
-            std::memset(dc.armOut.right_arm_joints, 0, sizeof(dc.armOut.right_arm_joints));
-            std::memset(dc.armOut.left_arm_cart, 0, sizeof(dc.armOut.left_arm_cart));
-            std::memset(dc.armOut.right_arm_cart, 0, sizeof(dc.armOut.right_arm_cart));
-            dc.shmArmOut.set(&dc.armOut);
-
-            follow_model_v3_.reset();
-            std::cout << "[switchServoMode_v7] stage=FollowPosition.construct(robot_0, ik_model_)" << std::endl;
-            follow_position_v3_ =
-                std::make_unique<rokae::FollowPosition<7>>(robot_0, ik_model_);
-            std::cout << "[switchServoMode_v7] stage=FollowPosition.setScale(1.0)" << std::endl;
-            follow_position_v3_->setScale(1.0);
-
-            std::cout << "[switchServoMode_v7] stage=FollowPosition.start(current_joint)" << std::endl;
-            follow_position_v3_->start(q_now);
-            std::cout << "[switchServoMode_v7] stage=FollowPosition.start(done)" << std::endl;
-
-            is_servo_mode_left = true;
-            is_servo_mode_.store(true);
-            servo_mode_mask_.store(1);
-            rt_joint_servo_started_ = true;
-            rt_use_control_loop_v7_ = true;
-            rt_control_loop_v7_started_ = true;
-            rt_state_receiving_.store(true);
-            mode_ret = 2;
-
-            clear_switching();
-            std::cout << "servo mode enabled (v7 FollowPosition)" << std::endl;
-            return true;
-        }
-
-        stop_rt_session();
-        clear_switching();
-        std::cout << "servo mode disabled (v7 FollowPosition)" << std::endl;
-        return true;
-    } catch (const std::exception &e) {
-        rt_switching_.store(false);
-        std::cerr << "switchServoMode_v7 exception: " << e.what() << std::endl;
-        return false;
-    }
-}
 
 bool AR5::setJoint_left(const std::vector<float> &JointPos, bool block) {
     if (JointPos.size() != static_cast<size_t>(arm_dof)) {
@@ -3361,6 +1794,16 @@ bool AR5::setJoint_left(const std::vector<float> &JointPos, bool block) {
                   << " joints, got " << JointPos.size() << std::endl;
         return false;
     }
+
+    struct SwitchingGuard {
+        AR5 *self;
+        explicit SwitchingGuard(AR5 *driver) : self(driver) {
+            self->rt_switching_.store(true);
+        }
+        ~SwitchingGuard() {
+            self->rt_switching_.store(false);
+        }
+    } switching_guard(this);
 
     auto max_abs_diff = [](const std::array<double, 7> &a,
                            const std::array<double, 7> &b) -> double {
@@ -3372,6 +1815,50 @@ bool AR5::setJoint_left(const std::vector<float> &JointPos, bool block) {
     };
 
     std::error_code ec;
+
+    auto stop_realtime_for_nrt = [&]() -> bool {
+        is_servo_mode_left = false;
+        is_servo_mode_.store(false);
+        servo_mode_mask_.store(0);
+        mode_ret = 1;
+        rt_servo_started_ = false;
+        rt_joint_servo_active_ = false;
+        rt_vla_servo_active_ = false;
+        rt_cartesian_servo_active_ = false;
+
+        if (rtCon_) {
+            try { rtCon_->stopLoop(); } catch (...) {}
+            try { rtCon_->stopMove(); } catch (...) {}
+            try { rtCon_->stopServoJoint(); } catch (...) {}
+        }
+        try {
+            robot_0.stopReceiveRobotState();
+            rt_state_receiving_.store(false);
+        } catch (...) {
+            rt_state_receiving_.store(false);
+        }
+        rtCon_.reset();
+
+        ec.clear();
+        robot_0.setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec);
+        if (ec) {
+            std::cerr << "setMotionControlMode(NrtCommand) before MoveAbsJ failed: "
+                      << ec.message() << std::endl;
+            return false;
+        }
+        ec.clear();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return true;
+    };
+
+    if (rtCon_ || rt_servo_started_ || is_servo_mode_left ||
+        rt_state_receiving_.load() || rt_joint_servo_active_ ||
+        rt_vla_servo_active_ || rt_cartesian_servo_active_) {
+        if (!stop_realtime_for_nrt()) {
+            std::cerr << "failed to prepare NrtCommand before MoveAbsJ" << std::endl;
+            return false;
+        }
+    }
 
     if (!clearError()) {
         std::cerr << "clearError before MoveAbsJ failed" << std::endl;
@@ -3677,64 +2164,7 @@ bool AR5::solveDeltaIkLeft(
     }
 }
 
-bool AR5::calcFkLeft(
-    const std::array<double, 7> &joints,
-    rokae::CartesianPosition &pose,
-    int &solver_code,
-    std::string &message,
-    long long *fk_lock_wait_us,
-    long long *fk_model_calc_us) {
-    if (fk_lock_wait_us != nullptr) {
-        *fk_lock_wait_us = 0;
-    }
-    if (fk_model_calc_us != nullptr) {
-        *fk_model_calc_us = 0;
-    }
 
-    solver_code = -999;
-    message.clear();
-
-    try {
-        std::error_code fk_ec;
-        const auto model_calc_begin = std::chrono::steady_clock::now();
-        pose = ik_model_.calcFk(joints, fk_ec);
-        if (fk_model_calc_us != nullptr) {
-            *fk_model_calc_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - model_calc_begin).count();
-        }
-        if (fk_ec) {
-            solver_code = fk_ec.value();
-            message = std::string("official calcFk failed: ") + fk_ec.message();
-            return false;
-        }
-
-        solver_code = 0;
-        message = "official calcFk success";
-        return true;
-    } catch (const std::exception &e) {
-        solver_code = -1000;
-        message = std::string("official FK exception: ") + e.what();
-        return false;
-    }
-}
-
-float AR5::calCartesionDistances(
-    const std::vector<float> &currentLeft,
-    const std::vector<float> &desiredLeft
-    ){
-
-    if (currentLeft.size() != 3){
-        throw std::invalid_argument("Current Cartesian positions must have 3 elements (x,y,z)");
-    }
-    //计算左臂
-    float leftDist = 0.0f;
-    for (size_t i = 0; i < 3; ++i) {
-        leftDist += std::pow(currentLeft[i] - desiredLeft[i],2);
-    }
-    leftDist = std::sqrt(leftDist);
-
-    return leftDist;
-}
 
 bool AR5::setCircularMove_left(const std::vector<float> &end_pos,double elbow, bool has_elbow, 
     const std::vector<float> &mid_pos, double mid_elbow, bool mid_has_elbow, bool is_block){
@@ -3773,69 +2203,6 @@ bool AR5::setCircularMove_left(const std::vector<float> &end_pos,double elbow, b
     return true;
 }    
 
-
-bool AR5::setJointServo(double *JPos_left, double *JPos_right) {
-    (void)JPos_right;
-
-    if (JPos_left == nullptr) {
-        std::cerr << "setJointServo: JPos_left is null" << std::endl;
-        return false;
-    }
-
-    if (!rt_joint_servo_started_ || !rtCon_) {
-        std::cerr << "setJointServo: RT servo is not started" << std::endl;
-        return false;
-    }
-
-    if (rt_use_control_loop_v3_ || rt_use_control_loop_v4_) {
-        rokae::JointPosition cmd(arm_dof, 0.0);
-        for (int i = 0; i < arm_dof; ++i) {
-            cmd.joints[i] = JPos_left[i];
-        }
-        cmd_joint_value_left = cmd;
-        return true;
-    }
-
-    if (rt_use_control_loop_v7_) {
-        std::array<double, 7> target{};
-        for (int i = 0; i < arm_dof; ++i) {
-            target[i] = JPos_left[i];
-        }
-
-        rokae::JointPosition cmd(arm_dof, 0.0);
-        for (int i = 0; i < arm_dof; ++i) {
-            cmd.joints[i] = target[i];
-            rt_v4_last_callback_cmd_[i].store(target[i]);
-        }
-        rt_v4_last_callback_seq_.fetch_add(1);
-        cmd_joint_value_left = cmd;
-
-        try {
-            if (follow_position_v3_) {
-                std::lock_guard<std::mutex> lock(mtx);
-                follow_position_v3_->update(target);
-            }
-            return true;
-        } catch (const std::exception &e) {
-            std::cerr << "FollowPosition.update failed: " << e.what() << std::endl;
-            return false;
-        }
-    }
-
-    try {
-        rokae::JointPosition cmd(arm_dof, 0.0);
-        for (int i = 0; i < arm_dof; ++i) {
-            cmd.joints[i] = JPos_left[i];
-        }
-
-        rtCon_->sendCommand(cmd);
-        cmd_joint_value_left = cmd;
-        return true;
-    } catch (const std::exception &e) {
-        std::cerr << "sendCommand(JointPosition) failed: " << e.what() << std::endl;
-        return false;
-    }
-}
 
 bool AR5::getMotorCommand(std::vector<float> &cmdJointVel,
                           std::vector<float> &cmdQuatVel,
@@ -3889,6 +2256,66 @@ bool AR5::getMotorActual(std::vector<float> &actJointVel,
     }
 
     ec.clear();
+
+    // ServoJ and ServoL both receive jointPos_m + tcpPose_m in their RT loop
+    // and publish the coherent measured pair through armOut.  Prefer that
+    // snapshot while a servo loop is active so telemetry/recording observes
+    // exactly the same TCP and joints as the controller.  Keep the SDK query
+    // below as the non-servo (and invalid-startup-snapshot) fallback.
+    if (isServoReadyLeft() && rt_state_receiving_.load()) {
+        Data::armStruct arm_out{};
+        dc.shmArmOut.get(&arm_out, true);
+
+        bool feedback_valid = true;
+        for (int i = 0; i < arm_dof; ++i) {
+            feedback_valid = feedback_valid &&
+                std::isfinite(arm_out.left_arm_joints[i]);
+        }
+        for (int i = 0; i < 6; ++i) {
+            feedback_valid = feedback_valid &&
+                std::isfinite(arm_out.left_arm_cart[i]);
+        }
+        const double translation_norm =
+            std::abs(arm_out.left_arm_cart[0]) +
+            std::abs(arm_out.left_arm_cart[1]) +
+            std::abs(arm_out.left_arm_cart[2]);
+        feedback_valid = feedback_valid && translation_norm > 1e-9;
+
+        if (feedback_valid) {
+            actJoint[0] = rokae::JointPosition(arm_dof, 0.0);
+            for (int i = 0; i < arm_dof; ++i) {
+                const double q = arm_out.left_arm_joints[i];
+                actJoint[0].joints[i] = q;
+                actJointVel[i] = static_cast<float>(q);
+            }
+
+            std::array<double, 6> tcp_posture{};
+            for (int i = 0; i < 3; ++i) {
+                actCartEuler[0].trans[i] = arm_out.left_arm_cart[i] * 0.001;
+                actCartEuler[0].rpy[i] = deg2rad(arm_out.left_arm_cart[i + 3]);
+                tcp_posture[i] = actCartEuler[0].trans[i];
+                tcp_posture[i + 3] = actCartEuler[0].rpy[i];
+                actCartVel[i] = static_cast<float>(arm_out.left_arm_cart[i]);
+                actCartVel[i + 3] = static_cast<float>(arm_out.left_arm_cart[i + 3]);
+            }
+
+            std::array<double, 16> tcp_tf{};
+            Eigen::Matrix4d tcp_matrix = Eigen::Matrix4d::Identity();
+            rokae::Utils::postureToTransArray(tcp_posture, tcp_tf);
+            rokae::Utils::arrayToTransMatrix_all(tcp_tf, tcp_matrix);
+            actCartQuat[0] = Eigen::Quaterniond(tcp_matrix.block<3, 3>(0, 0)).normalized();
+
+            actQuatVel[0] = static_cast<float>(arm_out.left_arm_cart[0]);
+            actQuatVel[1] = static_cast<float>(arm_out.left_arm_cart[1]);
+            actQuatVel[2] = static_cast<float>(arm_out.left_arm_cart[2]);
+            actQuatVel[3] = static_cast<float>(actCartQuat[0].w());
+            actQuatVel[4] = static_cast<float>(actCartQuat[0].x());
+            actQuatVel[5] = static_cast<float>(actCartQuat[0].y());
+            actQuatVel[6] = static_cast<float>(actCartQuat[0].z());
+            return true;
+        }
+    }
+
     std::lock_guard<std::mutex> lock(mtx);
     const auto q_now = robot_0.jointPos(ec);
     if (ec) {

@@ -1,0 +1,382 @@
+你的理解方向是对的，但这里有一个非常重要的细节：
+
+**不是“5个 transition 永远都是相对于同一个 tool 坐标系”。**
+
+而是：
+
+> **每一个 transition 的 action 都是相对于“当前时刻的 EEF frame”。**
+
+也就是说，每一步都会重新定义 tool 坐标系。
+
+---
+
+假设一个 episode 有 5 个 transition：
+
+[
+(s_0,a_0,s_1,a_1,s_2,a_2,s_3,a_3,s_4,a_4,s_5)
+]
+
+其中：
+
+* (s_t)：当前机器人状态
+* (a_t)：策略输出的动作
+
+动作：
+
+[
+a_t=
+[\Delta x,\Delta y,\Delta z,\Delta R]
+]
+
+是在：
+
+[
+EEF_t
+]
+
+坐标系下定义的。
+
+---
+
+## 举个具体例子
+
+初始：
+
+机器人：
+
+```
+世界坐标
+
+        z
+        |
+        |
+        O------x
+
+
+EEF0:
+
+x_tool --->
+
+```
+
+当前：
+
+[
+R_0=I
+]
+
+策略输出：
+
+[
+a_0=
+[0.01,0,0]
+]
+
+意思：
+
+沿当前夹爪 x 方向移动 1cm。
+
+所以：
+
+[
+T_1=T_0T_{\Delta}
+]
+
+移动后：
+
+```
+EEF1:
+
+x_tool --->
+
+位置 +1cm
+```
+
+---
+
+第二步：
+
+现在 EEF 已经变了。
+
+假设机器人旋转了90°：
+
+```
+EEF1:
+
+
+        y_tool
+          ↑
+
+
+          ●----> x_tool
+
+
+```
+
+注意：
+
+x_tool 已经不是世界 x。
+
+此时策略输出：
+
+[
+a_1=
+[0.01,0,0]
+]
+
+它表示：
+
+沿 **新的 x_tool** 前进。
+
+不是：
+
+世界坐标：
+
+[
++x
+]
+
+而是：
+
+[
+R_1
+\begin{bmatrix}
+0.01\0\0
+\end{bmatrix}
+]
+
+转换：
+
+[
+\Delta p_{world}=R_{eef}
+\Delta p_{eef}
+]
+
+---
+
+所以5个transition：
+
+| transition | 动作参考坐标 |
+| ---------- | ------ |
+| (a_0)      | EEF0   |
+| (a_1)      | EEF1   |
+| (a_2)      | EEF2   |
+| (a_3)      | EEF3   |
+| (a_4)      | EEF4   |
+
+每一步更新。
+
+---
+
+# 那 replay buffer 存什么？
+
+HIL-SERL/SAC里面：
+
+buffer里面不是存：
+
+```
+action=移动世界坐标x方向
+```
+
+而是：
+
+```
+obs:
+{
+ image,
+ eef pose,
+ robot state
+}
+
+
+action:
+
+[
+dx_tool,
+dy_tool,
+dz_tool,
+drx_tool,
+dry_tool,
+drz_tool
+]
+
+
+reward
+
+next_obs
+
+```
+
+例如：
+
+transition 1：
+
+```
+obs:
+
+EEF:
+位置:
+[0.5,0.2,0.3]
+
+姿态:
+R1
+
+
+action:
+
+[0.01,0,0]
+
+
+```
+
+transition 2：
+
+```
+obs:
+
+EEF:
+位置:
+[0.51,0.2,0.3]
+
+姿态:
+R2
+
+
+action:
+
+[0.01,0,0]
+
+```
+
+虽然 action 数值一样：
+
+```
+[0.01,0,0]
+```
+
+但是实际世界运动不同。
+
+因为：
+
+[
+R_1 \neq R_2
+]
+
+---
+
+# 为什么这样 RL 更容易？
+
+因为任务规律变简单。
+
+例如：
+
+抓杯子：
+
+人类说：
+
+> “夹爪往前伸一点”
+
+实际上：
+
+人的“前”是：
+
+```
+当前手的前方
+```
+
+不是：
+
+```
+机器人底座前方
+```
+
+所以 EEF frame 更接近人类操作。
+
+---
+
+# 对你的 VFA7 应该怎么实现？
+
+你的 policy 输出：
+
+假设：
+
+```python
+action = [
+0.01,
+0,
+0,
+0,
+0,
+0,
+1
+]
+```
+
+不要：
+
+```python
+target_xyz += action[:3]
+```
+
+因为这个默认是 world frame。
+
+应该：
+
+你的当前末端：
+
+```python
+T_world_tool
+
+=
+[
+R,p
+]
+```
+
+转换：
+
+```python
+delta_tool=np.array(
+[
+0.01,
+0,
+0
+])
+
+
+delta_world = R @ delta_tool
+
+
+target_position = p + delta_world
+```
+
+旋转：
+
+```python
+target_R = R @ delta_R
+```
+
+然后：
+
+```
+target SE3
+       |
+       |
+       v
+      IK
+       |
+       v
+    joint servo
+```
+
+---
+
+所以你的问题：
+
+> “假设我们有5个transition，他们的EEF移动5个都是相对于tool坐标吗？”
+
+准确答案：
+
+**是，但是每一个transition对应的是当时那个时刻的tool坐标系。不是整个trajectory固定一个tool坐标系。**
+
+这也是为什么 HIL-SERL 可以学习出类似人类遥操作的 manipulation skill。你之前做 SE(3) servo 的话，这个接口刚好可以直接接。

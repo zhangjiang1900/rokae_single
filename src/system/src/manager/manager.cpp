@@ -10,6 +10,8 @@ MNG::ManagerClass::ManagerClass() : fsm(FsmClass::instance())
     _auto = std::make_shared<Plan::AutoPlanClass>();
     _test = std::make_shared<Plan::TestPlanClass>();
     _remote = std::make_shared<Plan::RemotePlanRokaeClass>();
+    _remote_cas = std::make_shared<Plan::RemotePlanRokaeCasTestClass>();
+    _remote_hil = std::make_shared<Plan::RemotePlanRokaeHilInterventionClass>();
     _err = std::make_shared<Plan::ErrorPlanClass>();
 }
 MNG::ManagerClass::~ManagerClass() {}
@@ -22,6 +24,8 @@ bool MNG::ManagerClass::init()
     fsm.addCommon(*_manual, KeyEnum::Manual, "Manual", 0);
     fsm.addCommon(*_auto, KeyEnum::Auto, "Auto", 0);
     fsm.addCommon(*_remote, KeyEnum::Remote, "Remote", 0);
+    fsm.addCommon(*_remote_cas, KeyEnum::RemoteCas, "RemoteCas", 0);
+    fsm.addCommon(*_remote_hil, KeyEnum::RemoteHil, "RemoteHil", 0);
     fsm.addCommon(*_test, KeyEnum::Test, "Test", 1);
     fsm.init();
     return true;

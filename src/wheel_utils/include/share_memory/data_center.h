@@ -112,6 +112,8 @@ struct armStruct
 {
 	double left_arm_joints[7], right_arm_joints[7];
 	double left_arm_cart[6], right_arm_cart[6];
+	double elbow_left, elbow_right;
+	bool elbow_left_enabled, elbow_right_enabled;
 };
 
 struct waistStruct

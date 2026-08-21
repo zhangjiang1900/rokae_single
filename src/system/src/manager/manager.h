@@ -7,6 +7,8 @@
 #include "manual_plan.h"
 #include "idle_plan.h"
 #include "remote_plan_rokae.h"
+#include "remote_plan_rokae_cas_test.h"
+#include "remote_plan_rokae_hil_intervention.h"
 #include "test_plan.h"
 #include "error_plan.h"
 enum KeyEnum : int
@@ -16,6 +18,8 @@ enum KeyEnum : int
     Auto = 2,
     Test = 3,
     Remote = 4,
+    RemoteCas = 5,
+    RemoteHil = 6,
     Idle = 99,
     Err = -99
 };
@@ -36,6 +40,8 @@ namespace MNG
         std::shared_ptr<Plan::AutoPlanClass> _auto;
         std::shared_ptr<Plan::TestPlanClass> _test;
         std::shared_ptr<Plan::RemotePlanRokaeClass> _remote;
+        std::shared_ptr<Plan::RemotePlanRokaeCasTestClass> _remote_cas;
+        std::shared_ptr<Plan::RemotePlanRokaeHilInterventionClass> _remote_hil;
         std::shared_ptr<Plan::ErrorPlanClass> _err;
         FsmClass &fsm;
 

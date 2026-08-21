@@ -10,7 +10,9 @@
   <depend>rclpy</depend>
   <build_depend>system_common</build_depend>
   <exec_depend>system_common</exec_depend>
-  <depend>bridge_common</depend> 
+  <depend>bridge_common</depend>
+  <depend>sampler_common</depend>
+  <depend>remote_common</depend>
   <exec_depend>python3-flask</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <member_of_group>rosidl_interface_packages</member_of_group>

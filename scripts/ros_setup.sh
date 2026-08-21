@@ -9,12 +9,12 @@
 
 export PYTHONUNBUFFERED=1   # flush node logs immediately so panes aren't "frozen"
 
+# Every local ROS terminal must use the same private DDS graph.
+# shellcheck disable=SC1091
+source /home/zj/rokae_single/scripts/ros_local_domain.sh
+
 source /home/zj/anaconda3/etc/profile.d/conda.sh
 conda activate rokae
 
 source /opt/ros/humble/setup.bash
-# sampler_common lives only in the src/common workspace; source it as an underlay
-# BEFORE the main install so main packages overlay it. Without this, bridge_node fails
-# with: ModuleNotFoundError: No module named 'sampler_common'.
-[ -f ~/rokae_single/src/common/install/setup.bash ] && source ~/rokae_single/src/common/install/setup.bash
 source ~/rokae_single/install/setup.bash

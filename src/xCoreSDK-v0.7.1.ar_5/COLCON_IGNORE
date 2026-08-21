@@ -1,0 +1,1 @@
+# Vendored SDK: linked explicitly by src/arm/CMakeLists.txt, not built as a colcon package.
