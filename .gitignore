@@ -77,6 +77,10 @@ __pycache__
 .ruff_cache/
 .mypy_cache/
 .cache/
+*.egg-info/
+.venv/
+wandb/
+events.out.tfevents.*
 
 # Generated logs, reports, and temporary output
 *.log
@@ -116,6 +120,8 @@ __pycache__
 *.pth
 *.safetensors
 *.onnx
+*.learner_checkpoint.lock
+/src/reinforcement_learning/hil-serl/examples/experiments/rokae_grasp/classifier_ckpt
 
 # Local upstream repositories (keep their independent Git history out)
 /src/franka/RLinf/
