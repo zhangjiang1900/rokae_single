@@ -36,7 +36,7 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 - [x] Write failing converter test.
 - [x] Remove conversion-time reward behavior.
 - [x] Write and pass standalone reward rule and `is_success` tests.
-- [ ] Implement pure discovery, validation, reward-array, and atomic H5-copy functions.
+- [x] Implement pure discovery, validation, reward-array, and atomic H5-copy functions.
 - [ ] Implement the isolated Tkinter marker GUI.
 
 ### Phase 3: Verification
@@ -72,6 +72,7 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 | 4 | Added approved episode-level `is_success` contract and selected in-place execution | design spec, implementation plan, this ledger | Baseline `tests.test_bag_to_h5_fk`: 9 tests pass |
 | 5 | Removed converter-created terminal reward dataset and stale reward metadata | `bag_to_h5.py`, `tests/test_bag_to_h5_fk.py` | RED: output still had reward; GREEN: focused suite 8 tests pass |
 | 6 | Added standalone ordered reward rules and strict scalar success validation | `reward_mark.py`, `tests/test_reward_mark.py` | RED: standalone module missing; GREEN: 3 rule tests pass |
+| 7 | Added camera/joint discovery, exact rollout naming, source inspection, metadata provenance, and atomic full-H5 copying | `reward_mark.py`, `tests/test_reward_mark.py` | RED: four writer interfaces missing; GREEN: all 7 reward-marker tests pass |
 
 ## 7. Validation Commands
 ```bash
@@ -84,4 +85,4 @@ git diff --check
 - None.
 
 ## 9. Next Step
-Codex next writes failing source discovery and atomic reward-copy tests.
+Codex next writes failing CLI and GUI-isolation entry-point tests.
