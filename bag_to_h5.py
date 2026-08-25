@@ -28,7 +28,6 @@ Structure written:
     joints/state/end/orientation       (N, 4) wxyz measured TCP (/sampler/end_pos)
     joints/action/end/position         (N, 3) recorded Cartesian action or joint FK
     joints/action/end/orientation      (N, 4) recorded Cartesian action or joint FK
-    reward                             (N,) float32, terminal row 1, others 0
     parameters/camera/{head,left,right}.json
     metadata.json
 """
@@ -487,15 +486,6 @@ def _write_actions_arm(hf, a_arm_cmd, a_eff_cmd):
     return arm_action, eff_action
 
 
-def _write_terminal_reward(hf, n_frames: int):
-    """Write sparse episode reward on this H5 view's primary timeline."""
-    reward = np.zeros((max(0, int(n_frames)),), dtype=np.float32)
-    if len(reward):
-        reward[-1] = 1.0
-    hf.create_dataset("reward", data=reward)
-    return reward
-
-
 def _pose_valid_rows(position, orientation):
     position = np.asarray(position)
     orientation = np.asarray(orientation)
@@ -737,10 +727,6 @@ def write_params_meta(hf, S, bag_path, mode, algo, n_frames, fps):
             "recorded_cartesian_action_valid_ratio": cart_action_valid_ratio,
             "state_end_source": "recorded dc.armOut TCP, with joint FK fallback",
             "action_end_source": "recorded Cartesian dc.armIn TCP when valid; otherwise action-joint FK",
-            "reward_semantics": "sparse terminal reward: final frame=1, all earlier frames=0",
-            "reward_timeline": (
-                "joints/timestamp" if mode == "normalize" else "timestamp"
-            ),
         },
     }
     if control_profile is not None:
@@ -761,7 +747,6 @@ def write_one(out_path: Path, S, bag_path, mode: str):
             n_frames, algo, meta_fps = write_aligned(hf, S, "joint")
         else:
             raise ValueError(f"unsupported H5 output mode: {mode!r}")
-        _write_terminal_reward(hf, n_frames)
         write_params_meta(hf, S, bag_path, mode, algo, n_frames, meta_fps)
     size_mb = out_path.stat().st_size / 1024 / 1024
     print(f"    → {out_path.name}  ({size_mb:.1f} MB, {n_frames} frames)")

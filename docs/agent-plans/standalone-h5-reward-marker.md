@@ -33,8 +33,9 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 - [x] Receive user approval and write implementation plan.
 
 ### Phase 2: Implementation
-- [ ] Write failing converter and reward-marker tests.
-- [ ] Remove conversion-time reward behavior.
+- [x] Write failing converter test.
+- [x] Remove conversion-time reward behavior.
+- [ ] Write failing reward-marker tests.
 - [ ] Implement pure discovery, validation, reward-array, and atomic H5-copy functions.
 - [ ] Implement the isolated Tkinter marker GUI.
 
@@ -69,6 +70,7 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 | 2 | Recorded approved standalone design and task state | design spec, this ledger | Manual self-review pending commit |
 | 3 | User approved written design; created task-by-task TDD implementation plan | implementation plan, this ledger | Plan checked against design; placeholder and whitespace scans pass |
 | 4 | Added approved episode-level `is_success` contract and selected in-place execution | design spec, implementation plan, this ledger | Baseline `tests.test_bag_to_h5_fk`: 9 tests pass |
+| 5 | Removed converter-created terminal reward dataset and stale reward metadata | `bag_to_h5.py`, `tests/test_bag_to_h5_fk.py` | RED: output still had reward; GREEN: focused suite 8 tests pass |
 
 ## 7. Validation Commands
 ```bash
@@ -81,4 +83,4 @@ git diff --check
 - None.
 
 ## 9. Next Step
-Codex next writes and runs Task 1's failing converter test.
+Codex next writes Task 2's failing standalone reward rule and `is_success` tests.

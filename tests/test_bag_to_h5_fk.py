@@ -167,16 +167,6 @@ height = 480
 
 
 class BagToH5TimelineAlignmentTest(unittest.TestCase):
-    def test_terminal_reward_handles_empty_and_nonempty_timelines(self):
-        with h5py.File("unused", "w", driver="core", backing_store=False) as h:
-            reward = bag_to_h5._write_terminal_reward(h, 4)
-            np.testing.assert_array_equal(reward, [0.0, 0.0, 0.0, 1.0])
-            self.assertEqual(reward.dtype, np.dtype(np.float32))
-
-        with h5py.File("unused", "w", driver="core", backing_store=False) as h:
-            reward = bag_to_h5._write_terminal_reward(h, 0)
-            self.assertEqual(reward.shape, (0,))
-
     def _streams_with_cameras_and_cartesian_action(self):
         streams = BagToH5ForwardKinematicsTest()._minimal_streams_without_end_topic()
         pvt_ts = np.arange(0, 120, 20, dtype=np.int64) * 1_000_000
@@ -282,20 +272,14 @@ class BagToH5TimelineAlignmentTest(unittest.TestCase):
             for mode, h5_path in output.items():
                 with h5py.File(h5_path, "r") as h:
                     self.assertNotIn("joints/end_topic_backup", h)
-                    metadata = h["metadata.json"][()].decode()
-                    self.assertIn('"primary_action_space": "cartesian"', metadata)
-                    self.assertNotIn("end_pose_backup", metadata)
-                    reward = h["reward"][:]
-                    timeline_key = (
-                        "joints/timestamp" if mode == "normalize" else "timestamp"
+                    metadata = json.loads(h["metadata.json"][()].decode())
+                    self.assertEqual(
+                        metadata["notes"]["primary_action_space"], "cartesian"
                     )
-                    self.assertEqual(reward.dtype, np.dtype(np.float32))
-                    self.assertEqual(reward.shape, h[timeline_key].shape)
-                    np.testing.assert_array_equal(reward[:-1], 0.0)
-                    self.assertEqual(float(reward[-1]), 1.0)
-                    self.assertIn(
-                        f'"reward_timeline": "{timeline_key}"', metadata
-                    )
+                    self.assertNotIn("end_pose_backup", json.dumps(metadata))
+                    self.assertNotIn("reward", h)
+                    self.assertNotIn("reward_semantics", metadata["notes"])
+                    self.assertNotIn("reward_timeline", metadata["notes"])
 
             with h5py.File(output["normalize"], "r") as h:
                 # Native stream offsets are retained against one Bag origin;
