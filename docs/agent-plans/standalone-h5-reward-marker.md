@@ -29,6 +29,7 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 - [x] Inspect `record.py`, `bag_to_h5.py`, `rl_mark.py`, tests, and sample H5 structure.
 - [x] Confirm output-copy semantics, naming, ranges, overlap behavior, and legacy reward handling.
 - [x] Write design specification.
+- [x] Receive user approval and write implementation plan.
 
 ### Phase 2: Implementation
 - [ ] Write failing converter and reward-marker tests.
@@ -63,6 +64,7 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 |---|---|---|---|
 | 1 | Confirmed reward is created by converter, not directly by recorder; inspected sample schemas | none | Read-only inspection of source and sample H5 |
 | 2 | Recorded approved standalone design and task state | design spec, this ledger | Manual self-review pending commit |
+| 3 | User approved written design; created task-by-task TDD implementation plan | implementation plan, this ledger | Plan checked against design; placeholder and whitespace scans pass |
 
 ## 7. Validation Commands
 ```bash
@@ -72,7 +74,7 @@ git diff --check
 ```
 
 ## 8. Open Questions / Blockers
-- [ ] User review of written design specification.
+- [ ] Choose inline or subagent-driven plan execution.
 
 ## 9. Next Step
-Codex next requests user review of the written design, then creates the implementation plan.
+Codex next starts the selected execution workflow at Task 1's failing test.
