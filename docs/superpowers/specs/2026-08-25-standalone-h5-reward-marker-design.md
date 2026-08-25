@@ -56,6 +56,8 @@ implementation:
 - allow a single-frame rule by using the same start and end frame;
 - provide shortcuts to put the current frame or final frame into the numeric
   fields.
+- require an episode result selection before generation: `success (1)` or
+  `failure (0)`.
 
 Frame numbers are 1-based and both range endpoints are inclusive. Reward values
 are finite `float32` values, so integers, decimals, zero, and negative values are
@@ -81,15 +83,16 @@ Generation performs these steps:
 3. Copy the complete source H5 to a temporary file in the destination directory.
 4. Open only the temporary copy, delete any legacy root `reward`, and create a
    new root `reward` dataset with one `float32` value per primary `timestamp`
-   frame.
+   frame. Delete any legacy root `is_success` and create a scalar `uint8`
+   `is_success` dataset from the operator's required success/failure selection.
 5. Remove the obsolete conversion-time `reward_semantics` and
    `reward_timeline` notes from copied metadata, then add marker provenance and
    the ordered reward rules. Other metadata remains unchanged.
 6. Flush and validate the temporary H5, then atomically replace the destination.
 
 Thus old H5 files that already contain a terminal reward are valid inputs: the
-old reward is replaced only in the copy. The source is always opened read-only
-and is never changed.
+old reward and old `is_success` are replaced only in the copy. The source is
+always opened read-only and is never changed.
 
 If the destination exists, the GUI asks before replacement. Cancelling,
 validation failure, copy failure, or H5 write failure leaves the existing
@@ -104,13 +107,16 @@ The tool rejects:
 - camera datasets whose frame count does not match the selected timeline;
 - start/end frames outside `1..N` or start greater than end;
 - empty, nonnumeric, NaN, or infinite rewards;
+- a missing success/failure choice or an `is_success` value other than integer
+  `0` or `1`;
 - an ambiguous episode source;
 - an output path that would resolve to the source path.
 
 Focused automated tests cover discovery, 1-based inclusive ranges, overlap
 precedence, legacy reward replacement, exact output paths, full data/attribute
-preservation, metadata cleanup/provenance, atomic overwrite behavior, invalid
-rules, and confirmation-independent writer functions. Existing conversion tests
+preservation, scalar `is_success` replacement, metadata cleanup/provenance,
+atomic overwrite behavior, invalid rules, and confirmation-independent writer
+functions. Existing conversion tests
 are updated to assert that new normalized and aligned H5 files contain no
 `reward` dataset or reward metadata.
 

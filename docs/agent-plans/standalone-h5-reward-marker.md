@@ -8,6 +8,7 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 - [ ] GUI independently discovers camera/joint episodes and previews their frames.
 - [ ] Operator can assign ordered, inclusive frame ranges to arbitrary finite float rewards.
 - [ ] Output is a complete source copy with a rebuilt `float32 reward` dataset.
+- [ ] Output contains a required operator-selected scalar `uint8 is_success` (`0` or `1`).
 - [ ] Legacy source rewards are replaced only in the output copy.
 - [ ] Output naming is `<episode>_{camera|joint}_reward.h5` below `<date>/rollout/{camera|joint}`.
 - [ ] Focused automated tests pass and the provided sample is validated offline.
@@ -52,6 +53,8 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 | 2026-08-25 | Complete source copy plus rebuilt root reward | Preserves all recording data while keeping source immutable | Reward-only sidecar H5; in-place editing |
 | 2026-08-25 | 1-based inclusive ordered range rules; later wins | Matches `rl_mark.py` frame convention and requested flexibility | 0-based ranges; rejecting overlap |
 | 2026-08-25 | Atomic destination replacement with confirmation | Prevents partial outputs and accidental overwrite | Direct in-place destination writes |
+| 2026-08-25 | Root scalar `uint8 is_success`, selected as success 1 or failure 0 | User requested an episode-level result field | Per-frame vector; inferred success |
+| 2026-08-25 | Execute directly on current `v1` branch | Explicit user choice after worktree check | Linked worktree |
 
 ## 5. Important Context
 - Relevant files: `record.py`, `bag_to_h5.py`, `src/reinforcement_learning/rl_mark.py`, `tests/test_bag_to_h5_fk.py`, new reward-marker tests.
@@ -65,6 +68,7 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 | 1 | Confirmed reward is created by converter, not directly by recorder; inspected sample schemas | none | Read-only inspection of source and sample H5 |
 | 2 | Recorded approved standalone design and task state | design spec, this ledger | Manual self-review pending commit |
 | 3 | User approved written design; created task-by-task TDD implementation plan | implementation plan, this ledger | Plan checked against design; placeholder and whitespace scans pass |
+| 4 | Added approved episode-level `is_success` contract and selected in-place execution | design spec, implementation plan, this ledger | Baseline `tests.test_bag_to_h5_fk`: 9 tests pass |
 
 ## 7. Validation Commands
 ```bash
@@ -74,7 +78,7 @@ git diff --check
 ```
 
 ## 8. Open Questions / Blockers
-- [ ] Choose inline or subagent-driven plan execution.
+- None.
 
 ## 9. Next Step
-Codex next starts the selected execution workflow at Task 1's failing test.
+Codex next writes and runs Task 1's failing converter test.

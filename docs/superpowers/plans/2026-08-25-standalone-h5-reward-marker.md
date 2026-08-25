@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Stop conversion-time reward creation and add a fully isolated Tkinter tool that writes atomically generated, reward-annotated copies of camera- or joint-aligned episode H5 files.
+**Goal:** Stop conversion-time reward creation and add a fully isolated Tkinter tool that writes atomically generated, reward-annotated copies with an operator-selected episode success result.
 
 **Architecture:** Keep `record.py` unchanged and remove reward creation at its actual source in `bag_to_h5.py`. Put all reward-marker domain logic and GUI code in one standalone `reward_mark.py`; expose pure discovery, validation, array-building, output-path, and atomic-copy functions so H5 behavior is testable without opening a display.
 
@@ -103,6 +103,7 @@ def make_source(root: Path, episode="16_18_59", alignment="camera", frames=6):
         hf.create_dataset("timestamp", data=np.arange(frames, dtype=np.int64))
         hf.create_dataset("payload", data=np.arange(frames * 2).reshape(frames, 2))
         hf.create_dataset("reward", data=np.ones(frames, dtype=np.float32))
+        hf.create_dataset("is_success", data=np.uint8(1))
         hf.create_dataset(
             "metadata.json",
             data=json.dumps({"notes": {
@@ -209,6 +210,14 @@ def build_reward_array(frame_count, rules):
         )
         rewards[rule.start_frame - 1:rule.end_frame] = np.float32(rule.value)
     return rewards
+
+
+def validate_is_success(value):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise RewardMarkError("is_success must be integer 0 or 1")
+    if int(value) not in (0, 1):
+        raise RewardMarkError("is_success must be integer 0 or 1")
+    return np.uint8(value)
 ```
 
 - [ ] **Step 4: Run the rule tests and verify GREEN**
@@ -253,11 +262,15 @@ Then generate a copy:
 output = reward_mark.write_reward_copy(
     source,
     [reward_mark.RewardRule(2, 4, 1), reward_mark.RewardRule(4, 4, 100)],
+    is_success=0,
 )
 with h5py.File(source.h5_path, "r") as original:
     np.testing.assert_array_equal(original["reward"][:], np.ones(6))
 with h5py.File(output, "r") as marked:
     np.testing.assert_array_equal(marked["reward"][:], [0, 1, 1, 100, 0, 0])
+    self.assertEqual(marked["is_success"].shape, ())
+    self.assertEqual(marked["is_success"].dtype, np.dtype("uint8"))
+    self.assertEqual(int(marked["is_success"][()]), 0)
     np.testing.assert_array_equal(marked["payload"][:], np.arange(12).reshape(6, 2))
     self.assertEqual(marked.attrs["root_attr"], "preserve-me")
     metadata = json.loads(marked["metadata.json"][()].decode("utf-8"))
@@ -267,9 +280,9 @@ with h5py.File(output, "r") as marked:
     self.assertEqual(metadata["reward_annotation"]["rules"][1]["value"], 100.0)
 ```
 
-Also assert an existing destination raises `FileExistsError` unless
-`overwrite=True`, and invalid rules leave the bytes of an existing destination
-unchanged.
+Also assert missing/invalid `is_success` is rejected, an existing destination
+raises `FileExistsError` unless `overwrite=True`, and invalid input leaves the
+bytes of an existing destination unchanged.
 
 - [ ] **Step 2: Run the new tests and verify RED**
 
@@ -367,13 +380,16 @@ does not resolve to the source.
 Implement:
 
 ```python
-def write_reward_copy(source, rules, output_path=None, overwrite=False):
+def write_reward_copy(
+    source, rules, is_success, output_path=None, overwrite=False
+):
     summary = inspect_h5_source(source)
     normalized_rules = [
         validate_rule(r.start_frame, r.end_frame, r.value, summary.frame_count)
         for r in rules
     ]
     rewards = build_reward_array(summary.frame_count, normalized_rules)
+    success_value = validate_is_success(is_success)
     destination = Path(output_path) if output_path else reward_output_path(
         source.episode_dir.parent, source
     )
@@ -391,7 +407,12 @@ def write_reward_copy(source, rules, output_path=None, overwrite=False):
             if "reward" in hf:
                 del hf["reward"]
             hf.create_dataset("reward", data=rewards, dtype=np.float32)
-            _update_reward_metadata(hf, source, normalized_rules)
+            if "is_success" in hf:
+                del hf["is_success"]
+            hf.create_dataset("is_success", data=success_value, dtype=np.uint8)
+            _update_reward_metadata(
+                hf, source, normalized_rules, int(success_value)
+            )
             hf.flush()
         _validate_reward_output(temporary, summary.frame_count)
         os.replace(temporary, destination)
@@ -416,6 +437,7 @@ metadata["reward_annotation"] = {
     "frame_index_base": 1,
     "overlap_policy": "later_rule_wins",
     "default_reward": 0.0,
+    "is_success": is_success,
     "rules": [asdict(rule) for rule in rules],
 }
 ```
@@ -506,6 +528,7 @@ Inside `launch_gui`, define a `RewardMarkApp` that owns:
 - rule entries for start/end/value, buttons for current-frame start/end, final
   frame, add, update, delete, and clear-all;
 - a `ttk.Treeview` preserving rule order and showing start/end/value;
+- required success/failure radio buttons backed by an initially-unset variable;
 - `Generate Reward H5` and `Generate & Next` buttons;
 - dirty-change confirmation on alignment, episode, and window close;
 - destination overwrite confirmation before calling `write_reward_copy`;
@@ -514,7 +537,9 @@ Inside `launch_gui`, define a `RewardMarkApp` that owns:
 All rule mutations call `validate_rule`, rebuild the current reward array, mark
 the episode dirty, redraw the timeline, and refresh the current-frame reward.
 Generation reports the exact output path, clears dirty state only after success,
-and leaves the source H5 read-only throughout.
+and leaves the source H5 read-only throughout. It refuses generation until the
+operator selects success (`1`) or failure (`0`) and passes that integer to
+`write_reward_copy`.
 
 - [ ] **Step 5: Run tests and compilation**
 
@@ -554,7 +579,7 @@ Expected: zero failures, errors, syntax errors, or whitespace errors.
 Run a short Python command that imports `reward_mark`, points an
 `EpisodeSource` at
 `record_data/2026-08-17/16_18_59/16_18_59_align_camera.h5`, hashes the source,
-writes a temporary output with rules `2..4=1` and `131..131=100`, then asserts:
+writes a temporary failure output with rules `2..4=1` and `131..131=100`, then asserts:
 
 ```python
 assert source_hash_before == source_hash_after
@@ -562,6 +587,9 @@ assert len(output_h5["reward"]) == len(output_h5["timestamp"])
 assert output_h5["reward"].dtype == np.dtype("float32")
 assert output_h5["reward"][1:4].tolist() == [1.0, 1.0, 1.0]
 assert output_h5["reward"][-1] == 100.0
+assert output_h5["is_success"].shape == ()
+assert output_h5["is_success"].dtype == np.dtype("uint8")
+assert int(output_h5["is_success"][()]) == 0
 ```
 
 Use `tempfile.TemporaryDirectory`; do not write under the real `rollout`
