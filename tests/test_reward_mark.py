@@ -1,9 +1,12 @@
+import contextlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import h5py
 import numpy as np
@@ -274,6 +277,62 @@ class RewardSourceWriterTest(unittest.TestCase):
 
             self.assertEqual(output.read_bytes(), original_output)
             self.assertEqual(list(output.parent.glob("*.tmp.h5")), [])
+
+
+class RewardCliTest(unittest.TestCase):
+    def setUp(self):
+        self.assertIsNotNone(reward_mark)
+        for name in ("build_arg_parser", "print_listing", "launch_gui", "main"):
+            self.assertTrue(hasattr(reward_mark, name), f"missing function: {name}")
+
+    def test_parser_defaults_to_camera_and_module_is_isolated(self):
+        parser = reward_mark.build_arg_parser()
+        args = parser.parse_args(["/tmp/record-date"])
+
+        self.assertEqual(args.data_dir, Path("/tmp/record-date"))
+        self.assertEqual(args.alignment, "camera")
+        self.assertIsNone(args.episode)
+        self.assertFalse(args.list_only)
+        source = MODULE_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("import rl_mark", source)
+        self.assertNotIn("from rl_mark", source)
+
+    def test_list_only_prints_discovered_episode_and_output_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_source(root, "16_18_59", "camera")
+            output = io.StringIO()
+
+            with contextlib.redirect_stdout(output):
+                result = reward_mark.print_listing(root, "camera")
+
+            self.assertEqual(result, 0)
+            listing = output.getvalue()
+            self.assertIn("16_18_59", listing)
+            self.assertIn("16_18_59_align_camera.h5", listing)
+            self.assertIn("16_18_59_camera_reward.h5", listing)
+
+    def test_main_resolves_directory_and_launches_selected_episode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_source(root, "16_18_59", "joint")
+            argv = [
+                "reward_mark.py",
+                str(root),
+                "--alignment",
+                "joint",
+                "--episode",
+                "16_18_59",
+            ]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                reward_mark, "launch_gui"
+            ) as launch_gui:
+                result = reward_mark.main()
+
+            self.assertEqual(result, 0)
+            launch_gui.assert_called_once_with(
+                root.resolve(), "joint", "16_18_59"
+            )
 
 
 if __name__ == "__main__":
