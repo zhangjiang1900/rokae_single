@@ -4,15 +4,15 @@
 Remove conversion-time rewards and implement a fully isolated offline GUI that writes reward-marked H5 copies.
 
 ## 1. Success Criteria
-- [ ] New normalize/camera/joint H5 files contain no root `reward` or reward metadata.
-- [ ] GUI independently discovers camera/joint episodes and previews their frames.
-- [ ] Operator can assign ordered, inclusive frame ranges to arbitrary finite float rewards.
-- [ ] Output is a complete source copy with a rebuilt `float32 reward` dataset.
-- [ ] Output contains a required operator-selected scalar `uint8 is_success` (`0` or `1`).
-- [ ] Legacy source rewards are replaced only in the output copy.
-- [ ] Output naming is `<episode>_{camera|joint}_reward.h5` below `<date>/rollout/{camera|joint}`.
-- [ ] Focused automated tests pass and the provided sample is validated offline.
-- [ ] Source H5 files, `rl_mark.py`, robot motion, ROS, hardware, and safety behavior do not change.
+- [x] New normalize/camera/joint H5 files contain no root `reward` or reward metadata.
+- [x] GUI independently discovers camera/joint episodes and previews their frames.
+- [x] Operator can assign ordered, inclusive frame ranges to arbitrary finite float rewards.
+- [x] Output is a complete source copy with a rebuilt `float32 reward` dataset.
+- [x] Output contains a required operator-selected scalar `uint8 is_success` (`0` or `1`).
+- [x] Legacy source rewards are replaced only in the output copy.
+- [x] Output naming is `<episode>_{camera|joint}_reward.h5` below `<date>/rollout/{camera|joint}`.
+- [x] Focused automated tests pass and the provided sample is validated offline.
+- [x] Source H5 files, `rl_mark.py`, robot motion, ROS, hardware, and safety behavior do not change.
 
 ## 2. Scope
 ### In scope
@@ -40,12 +40,12 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 - [x] Implement the isolated Tkinter marker GUI.
 
 ### Phase 3: Verification
-- [ ] Run focused unit tests and Python compilation.
-- [ ] Validate an output generated from a temporary copy of the provided sample.
-- [ ] Confirm source hashes and schemas remain unchanged.
+- [x] Run focused unit tests and Python compilation.
+- [x] Validate an output generated from a temporary copy of the provided sample.
+- [x] Confirm source hashes and schemas remain unchanged.
 
 ### Phase 4: Cleanup / Handoff
-- [ ] Review `git diff`, update ledger, and report tested/untested behavior.
+- [x] Review `git diff`, update ledger, and report tested/untested behavior.
 
 ## 4. Decisions
 | Date | Decision | Reason | Alternatives rejected |
@@ -74,16 +74,31 @@ Remove conversion-time rewards and implement a fully isolated offline GUI that w
 | 6 | Added standalone ordered reward rules and strict scalar success validation | `reward_mark.py`, `tests/test_reward_mark.py` | RED: standalone module missing; GREEN: 3 rule tests pass |
 | 7 | Added camera/joint discovery, exact rollout naming, source inspection, metadata provenance, and atomic full-H5 copying | `reward_mark.py`, `tests/test_reward_mark.py` | RED: four writer interfaces missing; GREEN: all 7 reward-marker tests pass |
 | 8 | Added standalone CLI/listing and Tkinter preview/rule/result/output workflow | `reward_mark.py`, `tests/test_reward_mark.py` | RED: four CLI/GUI entry points missing; GREEN: all 10 marker tests pass; py_compile passes |
+| 9 | Ran full verification, real-sample atomic copy, isolation review, lint, and GUI startup smoke | no production changes | 18 tests pass; ruff passes; sample source SHA-256 unchanged; Xvfb GUI ran without errors |
 
 ## 7. Validation Commands
 ```bash
 python3 -m unittest tests.test_bag_to_h5_fk tests.test_reward_mark
 python3 -m py_compile bag_to_h5.py src/reinforcement_learning/reward_mark.py
+ruff check src/reinforcement_learning/reward_mark.py tests/test_reward_mark.py
 git diff --check
+python3 src/reinforcement_learning/reward_mark.py record_data/2026-08-17 --alignment camera --list-only
+python3 src/reinforcement_learning/reward_mark.py record_data/2026-08-17 --alignment joint --list-only
+timeout --kill-after=1s 4s xvfb-run -a python3 src/reinforcement_learning/reward_mark.py record_data/2026-08-17 --alignment camera --episode 16_18_59
 ```
+
+Results:
+
+- 18 tests passed with zero failures/errors.
+- Both Python files compile; Ruff and `git diff --check` pass.
+- Camera and joint discovery listed every matching 2026-08-17 episode with the approved destination names.
+- Temporary camera output from `16_18_59` had `reward=float32[131]`, scalar `is_success=uint8(0)`, range `2..4=1`, and final-frame reward `100`.
+- Source SHA-256 remained `1cd2017d343a86d95a630ce79e3525b15b76b51c79cdab5d59a836033e1b55d2` before and after generation.
+- GUI startup smoke produced no exception before the expected four-second timeout.
+- Interactive mouse/keyboard marking and confirmation dialogs still require operator UAT on the desktop.
 
 ## 8. Open Questions / Blockers
 - None.
 
 ## 9. Next Step
-Codex next runs full focused checks and temporary-output validation on the provided sample.
+Operator launches the GUI and performs one desktop UAT annotation on a camera or joint episode.
