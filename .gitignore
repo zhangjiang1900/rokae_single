@@ -134,3 +134,5 @@ events.out.tfevents.*
 
 # Locally compiled test executable (source is test_fk.cpp)
 /src/tools/test_fk
+
+/docs
