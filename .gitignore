@@ -38,6 +38,8 @@ third/*
 build/*
 
 /docs/
+/src/bridge/
+/src/driver/
 install
 log
 logs
