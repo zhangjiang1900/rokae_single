@@ -17,6 +17,7 @@
 | VR 遥操作 | 将 VR 控制器输入转换为机械臂运动目标。 | [`src/system/src/plan`](src/system/src/plan/) |
 | 正逆运动学 | 在关节角度和末端位姿之间进行正向计算与逆向求解。 | [`src/system/src/motion`](src/system/src/motion/) |
 | OpenPI RTC 执行 | 使用 Real-Time Chunking 实时衔接策略输出的动作序列，将笛卡尔目标送给机械臂伺服。 | [`execute_openpi_rokae_final.py`](src/vla/openpi-client/execute_openpi_rokae_final.py) |
+| 强化学习 | 包含 HIL-SERL 训练代码，以及奖励标注与轨迹回放工具。 | [`src/reinforcement_learning`](src/reinforcement_learning/) |
 
 <details>
 <summary>录制与回放笔记</summary>
