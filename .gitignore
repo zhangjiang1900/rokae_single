@@ -37,12 +37,7 @@ third/*
 .vscode
 build/*
 
-docs
-# Codex task ledgers are project memory and should be trackable.
-!docs/
-docs/*
-!docs/agent-plans/
-!docs/agent-plans/**
+/docs/
 install
 log
 logs
@@ -134,5 +129,3 @@ events.out.tfevents.*
 
 # Locally compiled test executable (source is test_fk.cpp)
 /src/tools/test_fk
-
-/docs
