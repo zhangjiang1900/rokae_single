@@ -1,6 +1,6 @@
 # ROKAE Single
 
-基于 ROS 2 Humble 的 ROKAE AR5 单臂控制平台，支持 VR 遥操作和 OpenPI 策略执行。
+基于 ROS 2 Humble 的 ROKAE AR5 单臂控制平台，支持 VR 遥操作和 数据采集，VLA于RL数据处理，VLA的RTC部署，和HIL-SERL训练。
 
 <p align="center">
   <img src="机械臂平台图.jpg" alt="ROKAE 机械臂实验平台实拍" width="600">
